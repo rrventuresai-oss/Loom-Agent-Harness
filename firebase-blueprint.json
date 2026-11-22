@@ -1,0 +1,449 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private user workspace configuration and storage settings for Loom Agent Harness.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "displayName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "storageMode": {
+          "type": "string",
+          "enum": ["firebase", "hybrid_drive"],
+          "maxLength": 32
+        },
+        "defaultProvider": {
+          "type": "string",
+          "maxLength": 40
+        },
+        "defaultModel": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "driveFolderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "driveFolderName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "uid",
+        "displayName",
+        "storageMode",
+        "defaultProvider",
+        "defaultModel",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "MemoryItem": {
+      "title": "MemoryItem",
+      "description": "Persistent long-term memory entry stored by the agent or user.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "content": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8000
+        },
+        "category": {
+          "type": "string",
+          "enum": ["fact", "preference", "procedure", "project", "reflection"],
+          "maxLength": 32
+        },
+        "importance": {
+          "type": "integer"
+        },
+        "source": {
+          "type": "string",
+          "enum": ["agent", "user", "workflow"],
+          "maxLength": 24
+        },
+        "tags": {
+          "type": "array"
+        },
+        "driveFileId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "title",
+        "content",
+        "category",
+        "importance",
+        "source",
+        "tags",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "SkillItem": {
+      "title": "SkillItem",
+      "description": "Reusable self-created or user-authored agent skill definition.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "slug": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9_]+$"
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["prompt_template", "js_transform", "connector_action"],
+          "maxLength": 32
+        },
+        "implementation": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 12000
+        },
+        "inputParams": {
+          "type": "array"
+        },
+        "version": {
+          "type": "integer"
+        },
+        "usageCount": {
+          "type": "integer"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "createdBy": {
+          "type": "string",
+          "enum": ["agent", "user"],
+          "maxLength": 16
+        },
+        "connectorId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "improvementNotes": {
+          "type": "string",
+          "maxLength": 2000
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "slug",
+        "description",
+        "kind",
+        "implementation",
+        "inputParams",
+        "version",
+        "usageCount",
+        "enabled",
+        "createdBy",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "WorkflowItem": {
+      "title": "WorkflowItem",
+      "description": "Modular multi-step, multi-LLM workflow pipeline.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 600
+        },
+        "steps": {
+          "type": "array"
+        },
+        "runCount": {
+          "type": "integer"
+        },
+        "lastRunOutput": {
+          "type": "string",
+          "maxLength": 20000
+        },
+        "driveFileId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "description",
+        "steps",
+        "runCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "VaultEntry": {
+      "title": "VaultEntry",
+      "description": "AES-256-GCM encrypted credential or OAuth token record for an LLM provider or external tool connector.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48
+        },
+        "category": {
+          "type": "string",
+          "enum": ["llm", "tool", "storage"],
+          "maxLength": 24
+        },
+        "authMethod": {
+          "type": "string",
+          "enum": ["api_key", "oauth_login", "session_token", "webhook"],
+          "maxLength": 24
+        },
+        "baseUrl": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "defaultModel": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "maskedPreview": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "ciphertext": {
+          "type": "string",
+          "maxLength": 8000
+        },
+        "iv": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "authTag": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "status": {
+          "type": "string",
+          "enum": ["connected", "error", "needs_reauth"],
+          "maxLength": 24
+        },
+        "accountHandle": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "scopes": {
+          "type": "array"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "label",
+        "provider",
+        "category",
+        "authMethod",
+        "baseUrl",
+        "defaultModel",
+        "maskedPreview",
+        "ciphertext",
+        "iv",
+        "authTag",
+        "status",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AgentRun": {
+      "title": "AgentRun",
+      "description": "Execution trace of an agentic task run with tool invocations and outcomes.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 10000
+        },
+        "response": {
+          "type": "string",
+          "maxLength": 40000
+        },
+        "provider": {
+          "type": "string",
+          "maxLength": 48
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "status": {
+          "type": "string",
+          "enum": ["running", "completed", "failed"],
+          "maxLength": 24
+        },
+        "steps": {
+          "type": "array"
+        },
+        "memoriesCreated": {
+          "type": "integer"
+        },
+        "skillsCreated": {
+          "type": "integer"
+        },
+        "durationMs": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "prompt",
+        "response",
+        "provider",
+        "model",
+        "status",
+        "steps",
+        "memoriesCreated",
+        "skillsCreated",
+        "durationMs",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Owner-only workspace settings and storage backend configuration."
+    },
+    "/users/{userId}/memories/{memoryId}": {
+      "schema": { "$ref": "#/entities/MemoryItem" },
+      "description": "Owner-only persistent agent memories."
+    },
+    "/users/{userId}/skills/{skillId}": {
+      "schema": { "$ref": "#/entities/SkillItem" },
+      "description": "Owner-only agent-authored and user-authored skills."
+    },
+    "/users/{userId}/workflows/{workflowId}": {
+      "schema": { "$ref": "#/entities/WorkflowItem" },
+      "description": "Owner-only modular multi-LLM workflow definitions."
+    },
+    "/users/{userId}/vault/{entryId}": {
+      "schema": { "$ref": "#/entities/VaultEntry" },
+      "description": "Owner-only encrypted LLM and external connector credentials."
+    },
+    "/users/{userId}/runs/{runId}": {
+      "schema": { "$ref": "#/entities/AgentRun" },
+      "description": "Owner-only immutable agent execution logs."
+    }
+  }
+}

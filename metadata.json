@@ -1,0 +1,8 @@
+{
+  "name": "Loom Agent Harness",
+  "description": "Modular multi-LLM agent harness with persistent memory, self-improving skill forge, encrypted connector vault, and Firebase + Google Drive storage.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

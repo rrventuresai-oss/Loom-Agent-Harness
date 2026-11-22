@@ -1,0 +1,400 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // =========================================================================
+    // Reusable Hardened Global Primitives
+    // =========================================================================
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(userId) {
+      return isVerified() && request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function parentUserExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function isValidStringList(arr, maxLen, maxItemLen) {
+      return arr is list
+        && arr.size() <= maxLen
+        && (arr.size() == 0 || (arr[0] is string && arr[0].size() <= maxItemLen));
+    }
+
+    function isValidMapList(arr, minLen, maxLen) {
+      return arr is list
+        && arr.size() >= minLen
+        && arr.size() <= maxLen
+        && (arr.size() == 0 || arr[0] is map);
+    }
+
+    // =========================================================================
+    // Validation Blueprints (Anti-Update-Gap)
+    // =========================================================================
+    function isValidUserProfile(data) {
+      return data.keys().hasAll([
+          'uid', 'displayName', 'storageMode', 'defaultProvider', 'defaultModel', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid', 'displayName', 'storageMode', 'defaultProvider', 'defaultModel',
+          'driveFolderId', 'driveFolderName', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.displayName is string && data.displayName.size() <= 120
+        && data.storageMode is string && data.storageMode.size() <= 32
+        && data.storageMode in ['firebase', 'hybrid_drive']
+        && data.defaultProvider is string && data.defaultProvider.size() <= 40
+        && data.defaultModel is string && data.defaultModel.size() <= 80
+        && (!('driveFolderId' in data) || (data.driveFolderId is string && data.driveFolderId.size() <= 128))
+        && (!('driveFolderName' in data) || (data.driveFolderName is string && data.driveFolderName.size() <= 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidMemoryItem(data) {
+      return data.keys().hasAll([
+          'ownerId', 'title', 'content', 'category', 'importance', 'source', 'tags', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'title', 'content', 'category', 'importance', 'source', 'tags', 'driveFileId', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 140
+        && data.content is string && data.content.size() >= 1 && data.content.size() <= 8000
+        && data.category is string && data.category.size() <= 32
+        && data.category in ['fact', 'preference', 'procedure', 'project', 'reflection']
+        && data.importance is int && data.importance >= 1 && data.importance <= 5
+        && data.source is string && data.source.size() <= 24
+        && data.source in ['agent', 'user', 'workflow']
+        && isValidStringList(data.tags, 10, 40)
+        && (!('driveFileId' in data) || (data.driveFileId is string && data.driveFileId.size() <= 128))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSkillItem(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'slug', 'description', 'kind', 'implementation',
+          'inputParams', 'version', 'usageCount', 'enabled', 'createdBy', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'slug', 'description', 'kind', 'implementation',
+          'inputParams', 'version', 'usageCount', 'enabled', 'createdBy',
+          'connectorId', 'improvementNotes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 64 && data.slug.matches('^[a-z0-9_]+$')
+        && data.description is string && data.description.size() >= 1 && data.description.size() <= 500
+        && data.kind is string && data.kind.size() <= 32
+        && data.kind in ['prompt_template', 'js_transform', 'connector_action']
+        && data.implementation is string && data.implementation.size() >= 1 && data.implementation.size() <= 12000
+        && isValidStringList(data.inputParams, 10, 140)
+        && data.version is int && data.version >= 1 && data.version <= 1000
+        && data.usageCount is int && data.usageCount >= 0 && data.usageCount <= 1000000
+        && data.enabled is bool
+        && data.createdBy is string && data.createdBy.size() <= 16 && data.createdBy in ['agent', 'user']
+        && (!('connectorId' in data) || (data.connectorId is string && data.connectorId.size() <= 128))
+        && (!('improvementNotes' in data) || (data.improvementNotes is string && data.improvementNotes.size() <= 2000))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkflowItem(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'description', 'steps', 'runCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'description', 'steps', 'runCount', 'lastRunOutput', 'driveFileId', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.description is string && data.description.size() <= 600
+        && isValidMapList(data.steps, 1, 12)
+        && data.runCount is int && data.runCount >= 0 && data.runCount <= 1000000
+        && (!('lastRunOutput' in data) || (data.lastRunOutput is string && data.lastRunOutput.size() <= 20000))
+        && (!('driveFileId' in data) || (data.driveFileId is string && data.driveFileId.size() <= 128))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidVaultEntry(data) {
+      return data.keys().hasAll([
+          'ownerId', 'label', 'provider', 'category', 'authMethod', 'baseUrl',
+          'defaultModel', 'maskedPreview', 'ciphertext', 'iv', 'authTag', 'status', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'label', 'provider', 'category', 'authMethod', 'baseUrl',
+          'defaultModel', 'maskedPreview', 'ciphertext', 'iv', 'authTag', 'status',
+          'accountHandle', 'scopes', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 100
+        && data.provider is string && data.provider.size() >= 1 && data.provider.size() <= 48
+        && data.category is string && data.category.size() <= 24 && data.category in ['llm', 'tool', 'storage']
+        && data.authMethod is string && data.authMethod.size() <= 24 && data.authMethod in ['api_key', 'oauth_login', 'session_token', 'webhook']
+        && data.baseUrl is string && data.baseUrl.size() <= 300
+        && data.defaultModel is string && data.defaultModel.size() <= 100
+        && data.maskedPreview is string && data.maskedPreview.size() <= 64
+        && data.ciphertext is string && data.ciphertext.size() <= 8000
+        && data.iv is string && data.iv.size() <= 64
+        && data.authTag is string && data.authTag.size() <= 64
+        && data.status is string && data.status.size() <= 24 && data.status in ['connected', 'error', 'needs_reauth']
+        && (!('accountHandle' in data) || (data.accountHandle is string && data.accountHandle.size() <= 120))
+        && (!('scopes' in data) || isValidStringList(data.scopes, 15, 120))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAgentRun(data) {
+      return data.keys().hasAll([
+          'ownerId', 'prompt', 'response', 'provider', 'model', 'status',
+          'steps', 'memoriesCreated', 'skillsCreated', 'durationMs', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'prompt', 'response', 'provider', 'model', 'status',
+          'steps', 'memoriesCreated', 'skillsCreated', 'durationMs', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.prompt is string && data.prompt.size() >= 1 && data.prompt.size() <= 10000
+        && data.response is string && data.response.size() <= 40000
+        && data.provider is string && data.provider.size() <= 48
+        && data.model is string && data.model.size() <= 100
+        && data.status is string && data.status.size() <= 24 && data.status in ['running', 'completed', 'failed']
+        && isValidMapList(data.steps, 0, 25)
+        && data.memoriesCreated is int && data.memoriesCreated >= 0 && data.memoriesCreated <= 50
+        && data.skillsCreated is int && data.skillsCreated >= 0 && data.skillsCreated <= 20
+        && data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 600000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    // =========================================================================
+    // Match Blocks
+    // =========================================================================
+    match /users/{userId} {
+      allow get: if isOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == userId
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isOwner(userId)
+        && isValidId(userId)
+        && isValidUserProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          // Action: Update workspace settings
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'displayName', 'storageMode', 'defaultProvider', 'defaultModel', 'updatedAt'
+          ]) ||
+          // Action: Link Google Drive folder
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'storageMode', 'driveFolderId', 'driveFolderName', 'updatedAt'
+          ])
+        );
+      allow delete: if isOwner(userId) && isValidId(userId);
+
+      // Subcollection: Persistent Memories
+      match /memories/{memoryId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(memoryId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(memoryId)
+          && isValidMemoryItem(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(memoryId)
+          && isValidMemoryItem(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Edit memory content
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'content', 'category', 'importance', 'tags', 'updatedAt'
+            ]) ||
+            // Action: Record Drive sync file ID
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'driveFileId', 'updatedAt'
+            ])
+          );
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(memoryId) && existing().ownerId == request.auth.uid;
+      }
+
+      // Subcollection: Self-Improving Skills
+      match /skills/{skillId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(skillId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(skillId)
+          && isValidSkillItem(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(skillId)
+          && isValidSkillItem(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Refine / self-improve skill definition
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'slug', 'description', 'kind', 'implementation',
+              'inputParams', 'version', 'connectorId', 'improvementNotes', 'updatedAt'
+            ]) ||
+            // Action: Toggle skill active state
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'enabled', 'updatedAt'
+            ]) ||
+            // Action: Increment usage count
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['usageCount', 'updatedAt'])
+              && incoming().usageCount == existing().usageCount + 1
+            )
+          );
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(skillId) && existing().ownerId == request.auth.uid;
+      }
+
+      // Subcollection: Modular Workflows
+      match /workflows/{workflowId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(workflowId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(workflowId)
+          && isValidWorkflowItem(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(workflowId)
+          && isValidWorkflowItem(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Edit workflow structure
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'description', 'steps', 'updatedAt'
+            ]) ||
+            // Action: Record workflow run result
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'runCount', 'lastRunOutput', 'updatedAt'
+            ]) ||
+            // Action: Record Drive sync file ID
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'driveFileId', 'updatedAt'
+            ])
+          );
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(workflowId) && existing().ownerId == request.auth.uid;
+      }
+
+      // Subcollection: Encrypted Credential & Connector Vault
+      match /vault/{entryId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(entryId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(entryId)
+          && isValidVaultEntry(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(entryId)
+          && isValidVaultEntry(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Rotate credential or update connector metadata
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'label', 'baseUrl', 'defaultModel', 'maskedPreview',
+              'ciphertext', 'iv', 'authTag', 'status', 'accountHandle', 'scopes', 'updatedAt'
+            ]) ||
+            // Action: Update connection health status
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'status', 'updatedAt'
+            ])
+          );
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(entryId) && existing().ownerId == request.auth.uid;
+      }
+
+      // Subcollection: Agent Execution Runs (Terminal State Locked)
+      match /runs/{runId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(runId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(runId)
+          && isValidAgentRun(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(runId)
+          && isValidAgentRun(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && existing().status == 'running'
+          && (
+            // Action: Finalize running execution trace
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'response', 'status', 'steps', 'memoriesCreated', 'skillsCreated', 'durationMs', 'updatedAt'
+            ])
+          );
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(runId) && existing().ownerId == request.auth.uid;
+      }
+    }
+  }
+}
