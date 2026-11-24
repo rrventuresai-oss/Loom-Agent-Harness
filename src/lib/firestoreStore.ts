@@ -10,16 +10,27 @@ import {
   setDoc,
   updateDoc,
   where,
+  getDocs,
 } from 'firebase/firestore';
 import {
+  type AgentAccentColor,
+  type AgentBotStyle,
+  type AgentComputerFile,
+  type AgentProfile,
   type AgentRun,
   BLUEPRINT_LIMITS,
   type MemoryCategory,
   type MemoryItem,
   type MemorySource,
+  type ScheduledTask,
+  type ScheduledTaskLastStatus,
+  type ScheduledTaskScheduleType,
+  type ScheduledTaskTargetType,
   type SkillItem,
   type SkillKind,
   type StorageMode,
+  type TelegramBridgeConfig,
+  type TelegramBridgeMode,
   type UserProfile,
   type VaultAuthMethod,
   type VaultCategory,
@@ -27,7 +38,9 @@ import {
   type VaultStatus,
   type WorkflowItem,
   type WorkflowStep,
+  deriveRunSubjectTitle,
   generateDocId,
+  sanitizeAgentHandle,
   sanitizeSlug,
 } from '../types/loom';
 import { OperationType, db, handleFirestoreError } from './firebase';
@@ -514,10 +527,384 @@ export async function updateVaultStatus(uid: string, entryId: string, status: Va
   }
 }
 
+export async function updateVaultWorkspaceConnection(
+  uid: string,
+  entryId: string,
+  updates: {
+    label?: string;
+    accountHandle?: string;
+    scopes?: string[];
+    status?: VaultStatus;
+  }
+): Promise<void> {
+  const path = `users/${uid}/vault/${entryId}`;
+  const payload: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  if (updates.label !== undefined) {
+    payload.label = updates.label.trim().slice(0, BLUEPRINT_LIMITS.vaultLabelMax);
+  }
+  if (updates.accountHandle !== undefined) {
+    payload.accountHandle = updates.accountHandle.trim().slice(0, 120);
+  }
+  if (updates.scopes !== undefined) {
+    payload.scopes = updates.scopes.map((s) => s.slice(0, 120)).slice(0, 15);
+  }
+  if (updates.status !== undefined) {
+    payload.status = updates.status;
+  }
+  try {
+    await updateDoc(doc(db, 'users', uid, 'vault', entryId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function rotateVaultEntrySecret(
+  uid: string,
+  entryId: string,
+  updates: {
+    maskedPreview: string;
+    ciphertext: string;
+    iv: string;
+    authTag: string;
+    status?: VaultStatus;
+  }
+): Promise<void> {
+  const path = `users/${uid}/vault/${entryId}`;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'vault', entryId), {
+      maskedPreview: updates.maskedPreview.slice(0, 64),
+      ciphertext: updates.ciphertext.slice(0, 4000),
+      iv: updates.iv.slice(0, 120),
+      authTag: updates.authTag.slice(0, 120),
+      status: updates.status ?? 'connected',
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
 export async function deleteVaultEntry(uid: string, entryId: string): Promise<void> {
   const path = `users/${uid}/vault/${entryId}`;
   try {
     await deleteDoc(doc(db, 'users', uid, 'vault', entryId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// ---------------- AI AGENTS & VIRTUAL COMPUTERS ----------------
+export function normalizeComputerPath(rawPath: string, defaultHome = '/home/agent'): string {
+  const clean = (rawPath || '').replace(/\\/g, '/').trim();
+  if (!clean) return `${defaultHome}/untitled.txt`;
+  const withRoot = clean.startsWith('/') ? clean : `${defaultHome}/${clean}`;
+  const segments = withRoot.split('/').filter((seg) => seg && seg !== '.' && seg !== '..');
+  return (`/${segments.join('/')}`).slice(0, BLUEPRINT_LIMITS.computerPathMax) || `${defaultHome}/untitled.txt`;
+}
+
+export function subscribeAgents(uid: string, cb: (items: AgentProfile[]) => void) {
+  const path = `users/${uid}/agents`;
+  const q = query(
+    collection(db, 'users', uid, 'agents'),
+    where('ownerId', '==', uid),
+    orderBy('updatedAt', 'desc')
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AgentProfile, 'id'>) }));
+      cb(items);
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, path)
+  );
+}
+
+export async function createAgentProfile(
+  uid: string,
+  input: {
+    name: string;
+    handle: string;
+    role: string;
+    description: string;
+    systemPrompt: string;
+    provider: string;
+    model: string;
+    vaultEntryId?: string;
+    computerEnabled: boolean;
+    webEnabled: boolean;
+    memoryEnabled: boolean;
+    selfImproveEnabled: boolean;
+    workspaceEnabled: boolean;
+    botStyle: AgentBotStyle;
+    accentColor: AgentAccentColor;
+  },
+  starterFiles?: Array<{ path: string; content: string; mimeType: string; executable?: boolean }>
+): Promise<string> {
+  const id = generateDocId('ag');
+  const path = `users/${uid}/agents/${id}`;
+  const cleanHandle = sanitizeAgentHandle(input.handle || input.name);
+
+  const payload: Record<string, unknown> = {
+    ownerId: uid,
+    name: (input.name.trim() || 'AI Agent').slice(0, BLUEPRINT_LIMITS.agentNameMax),
+    handle: cleanHandle,
+    role: (input.role.trim() || 'Autonomous AI Agent').slice(0, BLUEPRINT_LIMITS.agentRoleMax),
+    description: input.description.trim().slice(0, BLUEPRINT_LIMITS.agentDescMax),
+    systemPrompt: (input.systemPrompt.trim() || 'You are a helpful AI agent with your own computer.').slice(
+      0,
+      BLUEPRINT_LIMITS.agentPromptMax
+    ),
+    provider: input.provider.trim().slice(0, 48) || 'gemini',
+    model: input.model.trim().slice(0, 100) || 'gemini-4-hydrogen',
+    computerEnabled: Boolean(input.computerEnabled),
+    webEnabled: Boolean(input.webEnabled),
+    memoryEnabled: Boolean(input.memoryEnabled),
+    selfImproveEnabled: Boolean(input.selfImproveEnabled),
+    workspaceEnabled: Boolean(input.workspaceEnabled),
+    botStyle: input.botStyle,
+    accentColor: input.accentColor,
+    runCount: 0,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (input.vaultEntryId) {
+    payload.vaultEntryId = input.vaultEntryId.slice(0, 128);
+  }
+
+  try {
+    await setDoc(doc(db, 'users', uid, 'agents', id), payload);
+    const filesToSeed =
+      starterFiles && starterFiles.length > 0
+        ? starterFiles
+        : [
+            {
+              path: `/home/${cleanHandle}/README.md`,
+              mimeType: 'text/markdown',
+              executable: false,
+              content: `# ${payload.name} (@${cleanHandle})\n\nPersistent computer workspace initialized.\n`,
+            },
+          ];
+
+    for (const file of filesToSeed) {
+      await upsertAgentComputerFile(uid, id, {
+        path: normalizeComputerPath(file.path, `/home/${cleanHandle}`),
+        content: file.content,
+        mimeType: file.mimeType,
+        executable: Boolean(file.executable),
+      });
+    }
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateAgentProfile(
+  uid: string,
+  agentId: string,
+  updates: {
+    name: string;
+    handle: string;
+    role: string;
+    description: string;
+    systemPrompt: string;
+    provider: string;
+    model: string;
+    vaultEntryId?: string;
+    computerEnabled: boolean;
+    webEnabled: boolean;
+    memoryEnabled: boolean;
+    selfImproveEnabled: boolean;
+    workspaceEnabled: boolean;
+    botStyle: AgentBotStyle;
+    accentColor: AgentAccentColor;
+  }
+): Promise<void> {
+  const path = `users/${uid}/agents/${agentId}`;
+  const payload: Record<string, unknown> = {
+    name: (updates.name.trim() || 'AI Agent').slice(0, BLUEPRINT_LIMITS.agentNameMax),
+    handle: sanitizeAgentHandle(updates.handle || updates.name),
+    role: (updates.role.trim() || 'Autonomous AI Agent').slice(0, BLUEPRINT_LIMITS.agentRoleMax),
+    description: updates.description.trim().slice(0, BLUEPRINT_LIMITS.agentDescMax),
+    systemPrompt: (updates.systemPrompt.trim() || 'You are a helpful AI agent.').slice(
+      0,
+      BLUEPRINT_LIMITS.agentPromptMax
+    ),
+    provider: updates.provider.trim().slice(0, 48) || 'gemini',
+    model: updates.model.trim().slice(0, 100) || 'gemini-4-hydrogen',
+    computerEnabled: Boolean(updates.computerEnabled),
+    webEnabled: Boolean(updates.webEnabled),
+    memoryEnabled: Boolean(updates.memoryEnabled),
+    selfImproveEnabled: Boolean(updates.selfImproveEnabled),
+    workspaceEnabled: Boolean(updates.workspaceEnabled),
+    botStyle: updates.botStyle,
+    accentColor: updates.accentColor,
+    updatedAt: serverTimestamp(),
+  };
+  if (updates.vaultEntryId) {
+    payload.vaultEntryId = updates.vaultEntryId.slice(0, 128);
+  }
+  try {
+    await updateDoc(doc(db, 'users', uid, 'agents', agentId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function incrementAgentRunCount(
+  uid: string,
+  agentId: string,
+  currentCount: number
+): Promise<void> {
+  const path = `users/${uid}/agents/${agentId}`;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'agents', agentId), {
+      runCount: currentCount + 1,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteAgentProfile(uid: string, agentId: string): Promise<void> {
+  const path = `users/${uid}/agents/${agentId}`;
+  try {
+    const filesSnap = await getDocs(
+      query(collection(db, 'users', uid, 'agents', agentId, 'files'), where('ownerId', '==', uid))
+    );
+    for (const fDoc of filesSnap.docs) {
+      await deleteDoc(fDoc.ref);
+    }
+    await deleteDoc(doc(db, 'users', uid, 'agents', agentId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export function subscribeAgentComputerFiles(
+  uid: string,
+  agentId: string,
+  cb: (items: AgentComputerFile[]) => void
+) {
+  const path = `users/${uid}/agents/${agentId}/files`;
+  const q = query(
+    collection(db, 'users', uid, 'agents', agentId, 'files'),
+    where('ownerId', '==', uid),
+    orderBy('path', 'asc')
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<AgentComputerFile, 'id'>),
+      }));
+      cb(items);
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, path)
+  );
+}
+
+export async function listAgentComputerFilesOnce(
+  uid: string,
+  agentId: string
+): Promise<AgentComputerFile[]> {
+  const path = `users/${uid}/agents/${agentId}/files`;
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'users', uid, 'agents', agentId, 'files'),
+        where('ownerId', '==', uid),
+        orderBy('path', 'asc')
+      )
+    );
+    return snap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Omit<AgentComputerFile, 'id'>),
+    }));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function upsertAgentComputerFile(
+  uid: string,
+  agentId: string,
+  input: {
+    fileId?: string;
+    path: string;
+    content: string;
+    mimeType?: string;
+    executable?: boolean;
+  }
+): Promise<string> {
+  const normalizedPath = normalizeComputerPath(input.path);
+  let targetId = input.fileId;
+
+  if (!targetId) {
+    const existingSnap = await getDocs(
+      query(
+        collection(db, 'users', uid, 'agents', agentId, 'files'),
+        where('ownerId', '==', uid),
+        where('path', '==', normalizedPath)
+      )
+    );
+    if (!existingSnap.empty) {
+      targetId = existingSnap.docs[0].id;
+    }
+  }
+
+  const content = (input.content ?? '').slice(0, BLUEPRINT_LIMITS.computerContentMax);
+  const mimeType = (input.mimeType || 'text/plain').slice(0, 80);
+  const executable = Boolean(input.executable || normalizedPath.endsWith('.js'));
+
+  if (targetId) {
+    const docPath = `users/${uid}/agents/${agentId}/files/${targetId}`;
+    try {
+      await updateDoc(doc(db, 'users', uid, 'agents', agentId, 'files', targetId), {
+        path: normalizedPath,
+        content,
+        mimeType,
+        executable,
+        updatedAt: serverTimestamp(),
+      });
+      return targetId;
+    } catch (error) {
+      handleFirestoreError(error, OperationType.UPDATE, docPath);
+    }
+  }
+
+  const newId = generateDocId('acf');
+  const docPath = `users/${uid}/agents/${agentId}/files/${newId}`;
+  try {
+    await setDoc(doc(db, 'users', uid, 'agents', agentId, 'files', newId), {
+      ownerId: uid,
+      agentId,
+      path: normalizedPath,
+      content,
+      mimeType,
+      executable,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return newId;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, docPath);
+  }
+}
+
+export async function deleteAgentComputerFile(
+  uid: string,
+  agentId: string,
+  fileId: string
+): Promise<void> {
+  const path = `users/${uid}/agents/${agentId}/files/${fileId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'agents', agentId, 'files', fileId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }
@@ -547,24 +934,49 @@ export async function saveCompletedAgentRun(
 ): Promise<string> {
   const id = generateDocId('run');
   const path = `users/${uid}/runs/${id}`;
+  const cleanTitle = (input.title?.trim() || deriveRunSubjectTitle(input.prompt)).slice(
+    0,
+    BLUEPRINT_LIMITS.runTitleMax
+  );
+  const payload: Record<string, unknown> = {
+    ownerId: uid,
+    title: cleanTitle || 'Agent Run',
+    prompt: input.prompt.slice(0, BLUEPRINT_LIMITS.runPromptMax),
+    response: input.response.slice(0, BLUEPRINT_LIMITS.runResponseMax),
+    provider: input.provider.slice(0, 48),
+    model: input.model.slice(0, 100),
+    status: input.status,
+    steps: input.steps.slice(0, BLUEPRINT_LIMITS.runStepsMax),
+    memoriesCreated: Math.min(50, Math.max(0, Math.round(input.memoriesCreated))),
+    skillsCreated: Math.min(20, Math.max(0, Math.round(input.skillsCreated))),
+    durationMs: Math.min(600000, Math.max(0, Math.round(input.durationMs))),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (input.agentId) payload.agentId = input.agentId.slice(0, 128);
+  if (input.agentName) payload.agentName = input.agentName.slice(0, 100);
+
   try {
-    await setDoc(doc(db, 'users', uid, 'runs', id), {
-      ownerId: uid,
-      prompt: input.prompt.slice(0, BLUEPRINT_LIMITS.runPromptMax),
-      response: input.response.slice(0, BLUEPRINT_LIMITS.runResponseMax),
-      provider: input.provider.slice(0, 48),
-      model: input.model.slice(0, 100),
-      status: input.status,
-      steps: input.steps.slice(0, BLUEPRINT_LIMITS.runStepsMax),
-      memoriesCreated: Math.min(50, Math.max(0, Math.round(input.memoriesCreated))),
-      skillsCreated: Math.min(20, Math.max(0, Math.round(input.skillsCreated))),
-      durationMs: Math.min(600000, Math.max(0, Math.round(input.durationMs))),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    await setDoc(doc(db, 'users', uid, 'runs', id), payload);
     return id;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function renameAgentRun(uid: string, runId: string, title: string): Promise<void> {
+  const path = `users/${uid}/runs/${runId}`;
+  const cleanTitle = title.trim().slice(0, BLUEPRINT_LIMITS.runTitleMax);
+  if (!cleanTitle) {
+    throw new Error('Run name cannot be empty.');
+  }
+  try {
+    await updateDoc(doc(db, 'users', uid, 'runs', runId), {
+      title: cleanTitle,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
   }
 }
 
@@ -576,3 +988,301 @@ export async function deleteAgentRun(uid: string, runId: string): Promise<void> 
     handleFirestoreError(error, OperationType.DELETE, path);
   }
 }
+
+// ---------------- TELEGRAM REMOTE BRIDGES ----------------
+export function subscribeTelegramBridges(
+  uid: string,
+  cb: (items: TelegramBridgeConfig[]) => void
+) {
+  const path = `users/${uid}/telegramBridges`;
+  const q = query(
+    collection(db, 'users', uid, 'telegramBridges'),
+    where('ownerId', '==', uid),
+    orderBy('updatedAt', 'desc')
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<TelegramBridgeConfig, 'id'>),
+      }));
+      cb(items);
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, path)
+  );
+}
+
+export async function createTelegramBridge(
+  uid: string,
+  input: {
+    id?: string;
+    label: string;
+    vaultEntryId: string;
+    botUsername: string;
+    botName: string;
+    mode: TelegramBridgeMode;
+    webhookUrl?: string;
+    defaultAgentId?: string;
+    allowedChatIds: string[];
+    enabled: boolean;
+  }
+): Promise<string> {
+  const id = input.id && BLUEPRINT_LIMITS.idPattern.test(input.id) ? input.id : generateDocId('tg');
+  const path = `users/${uid}/telegramBridges/${id}`;
+  const cleanChatIds = Array.from(
+    new Set(input.allowedChatIds.map((c) => c.trim().slice(0, 64)).filter(Boolean))
+  ).slice(0, 20);
+
+  const payload: Record<string, unknown> = {
+    ownerId: uid,
+    label: (input.label.trim() || 'Telegram Bot').slice(0, 100),
+    vaultEntryId: input.vaultEntryId.slice(0, 128),
+    botUsername: input.botUsername.replace(/^@/, '').trim().slice(0, 64),
+    botName: (input.botName.trim() || input.botUsername).slice(0, 100),
+    mode: input.mode,
+    allowedChatIds: cleanChatIds,
+    enabled: Boolean(input.enabled),
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (input.webhookUrl) payload.webhookUrl = input.webhookUrl.trim().slice(0, 300);
+  if (input.defaultAgentId) payload.defaultAgentId = input.defaultAgentId.trim().slice(0, 128);
+
+  try {
+    await setDoc(doc(db, 'users', uid, 'telegramBridges', id), payload);
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateTelegramBridge(
+  uid: string,
+  bridgeId: string,
+  updates: {
+    label?: string;
+    botUsername?: string;
+    botName?: string;
+    mode?: TelegramBridgeMode;
+    webhookUrl?: string;
+    defaultAgentId?: string;
+    allowedChatIds?: string[];
+    enabled?: boolean;
+  }
+): Promise<void> {
+  const path = `users/${uid}/telegramBridges/${bridgeId}`;
+  const payload: Record<string, unknown> = {
+    updatedAt: serverTimestamp(),
+  };
+  if (updates.label !== undefined) {
+    payload.label = (updates.label.trim() || 'Telegram Bot').slice(0, 100);
+  }
+  if (updates.botUsername !== undefined) {
+    payload.botUsername = updates.botUsername.replace(/^@/, '').trim().slice(0, 64);
+  }
+  if (updates.botName !== undefined) {
+    payload.botName = (updates.botName.trim() || 'Telegram Bot').slice(0, 100);
+  }
+  if (updates.mode !== undefined) payload.mode = updates.mode;
+  if (updates.webhookUrl !== undefined) payload.webhookUrl = updates.webhookUrl.trim().slice(0, 300);
+  if (updates.defaultAgentId !== undefined) payload.defaultAgentId = updates.defaultAgentId.trim().slice(0, 128);
+  if (updates.allowedChatIds !== undefined) {
+    payload.allowedChatIds = Array.from(
+      new Set(updates.allowedChatIds.map((c) => c.trim().slice(0, 64)).filter(Boolean))
+    ).slice(0, 20);
+  }
+  if (updates.enabled !== undefined) payload.enabled = Boolean(updates.enabled);
+
+  try {
+    await updateDoc(doc(db, 'users', uid, 'telegramBridges', bridgeId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteTelegramBridge(uid: string, bridgeId: string): Promise<void> {
+  const path = `users/${uid}/telegramBridges/${bridgeId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'telegramBridges', bridgeId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+// ---------------- SCHEDULED TASKS & CRON JOBS ----------------
+export function subscribeScheduledTasks(uid: string, cb: (items: ScheduledTask[]) => void) {
+  const path = `users/${uid}/scheduledTasks`;
+  const q = query(
+    collection(db, 'users', uid, 'scheduledTasks'),
+    where('ownerId', '==', uid),
+    orderBy('updatedAt', 'desc')
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<ScheduledTask, 'id'>),
+      }));
+      cb(items);
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, path)
+  );
+}
+
+export async function createScheduledTask(
+  uid: string,
+  input: {
+    name: string;
+    description: string;
+    scheduleType: ScheduledTaskScheduleType;
+    cronExpression: string;
+    intervalMinutes?: number;
+    timezone: string;
+    targetType: ScheduledTaskTargetType;
+    agentId?: string;
+    workflowId?: string;
+    prompt: string;
+    notifyTelegram: boolean;
+    enabled: boolean;
+    nextRunAt?: string;
+  }
+): Promise<string> {
+  const id = generateDocId('cron');
+  const path = `users/${uid}/scheduledTasks/${id}`;
+  const payload: Record<string, unknown> = {
+    ownerId: uid,
+    name: (input.name.trim() || 'Scheduled Task').slice(0, BLUEPRINT_LIMITS.taskNameMax),
+    description: input.description.trim().slice(0, BLUEPRINT_LIMITS.taskDescMax),
+    scheduleType: input.scheduleType,
+    cronExpression: input.cronExpression.trim().slice(0, BLUEPRINT_LIMITS.taskCronMax),
+    timezone: (input.timezone.trim() || 'UTC').slice(0, 64),
+    targetType: input.targetType,
+    prompt: (input.prompt.trim() || 'Run scheduled check').slice(0, BLUEPRINT_LIMITS.taskPromptMax),
+    notifyTelegram: Boolean(input.notifyTelegram),
+    enabled: Boolean(input.enabled),
+    runCount: 0,
+    lastStatus: 'idle' as ScheduledTaskLastStatus,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (input.scheduleType === 'interval' && input.intervalMinutes !== undefined) {
+    payload.intervalMinutes = Math.min(43200, Math.max(1, Math.round(input.intervalMinutes)));
+  }
+  if (input.agentId) payload.agentId = input.agentId.trim().slice(0, 128);
+  if (input.workflowId) payload.workflowId = input.workflowId.trim().slice(0, 128);
+  if (input.nextRunAt) payload.nextRunAt = input.nextRunAt.slice(0, 64);
+
+  try {
+    await setDoc(doc(db, 'users', uid, 'scheduledTasks', id), payload);
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateScheduledTask(
+  uid: string,
+  taskId: string,
+  updates: {
+    name: string;
+    description: string;
+    scheduleType: ScheduledTaskScheduleType;
+    cronExpression: string;
+    intervalMinutes?: number;
+    timezone: string;
+    targetType: ScheduledTaskTargetType;
+    agentId?: string;
+    workflowId?: string;
+    prompt: string;
+    notifyTelegram: boolean;
+    enabled: boolean;
+    nextRunAt?: string;
+  }
+): Promise<void> {
+  const path = `users/${uid}/scheduledTasks/${taskId}`;
+  const payload: Record<string, unknown> = {
+    name: (updates.name.trim() || 'Scheduled Task').slice(0, BLUEPRINT_LIMITS.taskNameMax),
+    description: updates.description.trim().slice(0, BLUEPRINT_LIMITS.taskDescMax),
+    scheduleType: updates.scheduleType,
+    cronExpression: updates.cronExpression.trim().slice(0, BLUEPRINT_LIMITS.taskCronMax),
+    timezone: (updates.timezone.trim() || 'UTC').slice(0, 64),
+    targetType: updates.targetType,
+    agentId: (updates.agentId || '').trim().slice(0, 128),
+    workflowId: (updates.workflowId || '').trim().slice(0, 128),
+    prompt: (updates.prompt.trim() || 'Run scheduled check').slice(0, BLUEPRINT_LIMITS.taskPromptMax),
+    notifyTelegram: Boolean(updates.notifyTelegram),
+    enabled: Boolean(updates.enabled),
+    nextRunAt: (updates.nextRunAt || '').slice(0, 64),
+    updatedAt: serverTimestamp(),
+  };
+
+  if (updates.scheduleType === 'interval') {
+    payload.intervalMinutes = Math.min(43200, Math.max(1, Math.round(updates.intervalMinutes || 60)));
+  }
+
+  try {
+    await updateDoc(doc(db, 'users', uid, 'scheduledTasks', taskId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function toggleScheduledTaskEnabled(
+  uid: string,
+  taskId: string,
+  enabled: boolean,
+  nextRunAt: string
+): Promise<void> {
+  const path = `users/${uid}/scheduledTasks/${taskId}`;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'scheduledTasks', taskId), {
+      enabled,
+      nextRunAt: nextRunAt.slice(0, 64),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function recordScheduledTaskExecution(
+  uid: string,
+  taskId: string,
+  outcome: {
+    runCount: number;
+    lastStatus: ScheduledTaskLastStatus;
+    lastRunAt: string;
+    lastOutput: string;
+    nextRunAt: string;
+    enabled: boolean;
+  }
+): Promise<void> {
+  const path = `users/${uid}/scheduledTasks/${taskId}`;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'scheduledTasks', taskId), {
+      runCount: Math.min(1000000, Math.max(0, Math.round(outcome.runCount))),
+      lastStatus: outcome.lastStatus,
+      lastRunAt: outcome.lastRunAt.slice(0, 64),
+      lastOutput: outcome.lastOutput.slice(0, BLUEPRINT_LIMITS.taskOutputMax),
+      nextRunAt: outcome.nextRunAt.slice(0, 64),
+      enabled: Boolean(outcome.enabled),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteScheduledTask(uid: string, taskId: string): Promise<void> {
+  const path = `users/${uid}/scheduledTasks/${taskId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'scheduledTasks', taskId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+

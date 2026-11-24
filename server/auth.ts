@@ -32,6 +32,8 @@ const FIREBASE_JWKS = createRemoteJWKSet(
   new URL('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com')
 );
 
+const ALLOWED_EMAIL = 'joshjreed1@gmail.com';
+
 export async function verifyFirebaseIdToken(idToken: string): Promise<AuthenticatedUser> {
   const projectId = getFirebaseProjectId();
   const { payload } = await jwtVerify(idToken, FIREBASE_JWKS, {
@@ -46,6 +48,10 @@ export async function verifyFirebaseIdToken(idToken: string): Promise<Authentica
 
   if (!uid || !emailVerified) {
     throw new Error('Verified Firebase account required.');
+  }
+
+  if (email.toLowerCase() !== ALLOWED_EMAIL) {
+    throw new Error(`Access denied. This workspace is restricted to ${ALLOWED_EMAIL}.`);
   }
 
   return { uid, email, emailVerified, name };

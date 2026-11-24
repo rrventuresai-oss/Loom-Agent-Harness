@@ -1,5 +1,7 @@
 import {
+  Bot,
   Brain,
+  CalendarClock,
   FolderSync,
   GitBranch,
   KeyRound,
@@ -15,6 +17,8 @@ interface SidebarProps {
   activeSection: NavSection;
   onSelect: (section: NavSection) => void;
   counts: {
+    agents: number;
+    scheduler: number;
     workflows: number;
     skills: number;
     memories: number;
@@ -34,6 +38,8 @@ const NAV_ITEMS: Array<{
   icon: typeof Terminal;
 }> = [
   { id: 'console', label: 'Agent Console', icon: Terminal },
+  { id: 'agents', label: 'AI Agents', icon: Bot },
+  { id: 'scheduler', label: 'Task Scheduler', icon: CalendarClock },
   { id: 'workflows', label: 'Workflows', icon: GitBranch },
   { id: 'skills', label: 'Skill Forge', icon: Wrench },
   { id: 'memory', label: 'Memory Bank', icon: Brain },
@@ -53,6 +59,8 @@ export function Sidebar({
   onSignOut,
 }: SidebarProps) {
   function getCount(id: NavSection): number | null {
+    if (id === 'agents') return counts.agents;
+    if (id === 'scheduler') return counts.scheduler;
     if (id === 'workflows') return counts.workflows;
     if (id === 'skills') return counts.skills;
     if (id === 'memory') return counts.memories;

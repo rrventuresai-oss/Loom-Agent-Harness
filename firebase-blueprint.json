@@ -350,6 +350,165 @@
         "updatedAt"
       ]
     },
+    "AgentProfile": {
+      "title": "AgentProfile",
+      "description": "Custom AI agent bot persona with assigned LLM engine and persistent isolated virtual computer.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "handle": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 48,
+          "pattern": "^[a-z0-9_]+$"
+        },
+        "role": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "systemPrompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8000
+        },
+        "provider": {
+          "type": "string",
+          "maxLength": 48
+        },
+        "model": {
+          "type": "string",
+          "maxLength": 100
+        },
+        "vaultEntryId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "computerEnabled": {
+          "type": "boolean"
+        },
+        "webEnabled": {
+          "type": "boolean"
+        },
+        "memoryEnabled": {
+          "type": "boolean"
+        },
+        "selfImproveEnabled": {
+          "type": "boolean"
+        },
+        "workspaceEnabled": {
+          "type": "boolean"
+        },
+        "botStyle": {
+          "type": "string",
+          "enum": ["pulse", "analyst", "coder", "assistant"],
+          "maxLength": 32
+        },
+        "accentColor": {
+          "type": "string",
+          "enum": ["slate", "blue", "emerald", "amber", "rose", "indigo"],
+          "maxLength": 24
+        },
+        "runCount": {
+          "type": "integer"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "handle",
+        "role",
+        "description",
+        "systemPrompt",
+        "provider",
+        "model",
+        "computerEnabled",
+        "webEnabled",
+        "memoryEnabled",
+        "selfImproveEnabled",
+        "workspaceEnabled",
+        "botStyle",
+        "accentColor",
+        "runCount",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "AgentComputerFile": {
+      "title": "AgentComputerFile",
+      "description": "Persistent virtual filesystem file inside an AI agent's isolated computer.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "agentId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 240
+        },
+        "content": {
+          "type": "string",
+          "maxLength": 100000
+        },
+        "mimeType": {
+          "type": "string",
+          "maxLength": 80
+        },
+        "executable": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "agentId",
+        "path",
+        "content",
+        "mimeType",
+        "executable",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
     "AgentRun": {
       "title": "AgentRun",
       "description": "Execution trace of an agentic task run with tool invocations and outcomes.",
@@ -360,6 +519,19 @@
           "minLength": 1,
           "maxLength": 128,
           "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 140
+        },
+        "agentId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "agentName": {
+          "type": "string",
+          "maxLength": 100
         },
         "prompt": {
           "type": "string",
@@ -418,6 +590,186 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "TelegramBridgeConfig": {
+      "title": "TelegramBridgeConfig",
+      "description": "Configuration for linking a Telegram bot to prompt Loom agents remotely with chat allowlists.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "label": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "vaultEntryId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "botUsername": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "botName": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["polling", "webhook"],
+          "maxLength": 16
+        },
+        "webhookUrl": {
+          "type": "string",
+          "maxLength": 300
+        },
+        "defaultAgentId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "allowedChatIds": {
+          "type": "array"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "label",
+        "vaultEntryId",
+        "botUsername",
+        "botName",
+        "mode",
+        "allowedChatIds",
+        "enabled",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "ScheduledTask": {
+      "title": "ScheduledTask",
+      "description": "Recurring cron job, fixed-interval task, or scheduled one-shot automation run for Loom agents or workflows.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "scheduleType": {
+          "type": "string",
+          "enum": ["cron", "interval", "once"],
+          "maxLength": 16
+        },
+        "cronExpression": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "intervalMinutes": {
+          "type": "integer"
+        },
+        "timezone": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "targetType": {
+          "type": "string",
+          "enum": ["agent_prompt", "workflow"],
+          "maxLength": 24
+        },
+        "agentId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "workflowId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "prompt": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 8000
+        },
+        "notifyTelegram": {
+          "type": "boolean"
+        },
+        "enabled": {
+          "type": "boolean"
+        },
+        "runCount": {
+          "type": "integer"
+        },
+        "lastStatus": {
+          "type": "string",
+          "enum": ["idle", "running", "completed", "failed"],
+          "maxLength": 24
+        },
+        "lastRunAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "lastOutput": {
+          "type": "string",
+          "maxLength": 20000
+        },
+        "nextRunAt": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "description",
+        "scheduleType",
+        "cronExpression",
+        "timezone",
+        "targetType",
+        "prompt",
+        "notifyTelegram",
+        "enabled",
+        "runCount",
+        "lastStatus",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -441,9 +793,25 @@
       "schema": { "$ref": "#/entities/VaultEntry" },
       "description": "Owner-only encrypted LLM and external connector credentials."
     },
+    "/users/{userId}/agents/{agentId}": {
+      "schema": { "$ref": "#/entities/AgentProfile" },
+      "description": "Owner-only custom AI agents and autonomous bots."
+    },
+    "/users/{userId}/agents/{agentId}/files/{fileId}": {
+      "schema": { "$ref": "#/entities/AgentComputerFile" },
+      "description": "Owner-only persistent virtual computer filesystem per AI agent."
+    },
     "/users/{userId}/runs/{runId}": {
       "schema": { "$ref": "#/entities/AgentRun" },
-      "description": "Owner-only immutable agent execution logs."
+      "description": "Owner-only agent execution logs with editable run titles."
+    },
+    "/users/{userId}/telegramBridges/{bridgeId}": {
+      "schema": { "$ref": "#/entities/TelegramBridgeConfig" },
+      "description": "Owner-only Telegram bot remote prompting configurations and chat allowlists."
+    },
+    "/users/{userId}/scheduledTasks/{taskId}": {
+      "schema": { "$ref": "#/entities/ScheduledTask" },
+      "description": "Owner-only recurring cron jobs and scheduled agent/workflow tasks."
     }
   }
 }

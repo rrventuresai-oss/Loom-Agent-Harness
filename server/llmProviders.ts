@@ -1,4 +1,4 @@
-import { FunctionDeclaration, GoogleGenAI, Type } from '@google/genai';
+import { type FunctionDeclaration, GoogleGenAI, Type } from '@google/genai';
 import { validateOutboundUrl } from './ssrf.ts';
 
 export type ProviderId =
@@ -31,13 +31,21 @@ export interface UnifiedToolDefinition {
 
 export interface UnifiedToolCall {
   id: string;
+  nativeId?: string;
   name: string;
   args: Record<string, unknown>;
+}
+
+export interface UnifiedAttachment {
+  name: string;
+  mimeType: string;
+  base64Data?: string;
 }
 
 export interface UnifiedMessage {
   role: 'user' | 'assistant' | 'tool';
   content: string;
+  attachments?: UnifiedAttachment[];
   toolCalls?: UnifiedToolCall[];
   toolCallId?: string;
   toolName?: string;
@@ -189,10 +197,25 @@ export async function runLlmTurn(params: {
     const model = config.model || 'gemini-4-hydrogen';
     const contents = params.geminiHistory
       ? params.geminiHistory
-      : messages.map((m) => ({
-          role: m.role === 'assistant' ? 'model' : 'user',
-          parts: [{ text: m.content }],
-        }));
+      : messages.map((m) => {
+          const parts: Array<Record<string, unknown>> = [{ text: m.content }];
+          if (m.attachments?.length) {
+            for (const att of m.attachments) {
+              if (att.base64Data) {
+                parts.push({
+                  inlineData: {
+                    mimeType: att.mimeType,
+                    data: att.base64Data,
+                  },
+                });
+              }
+            }
+          }
+          return {
+            role: m.role === 'assistant' ? 'model' : 'user',
+            parts,
+          };
+        });
 
     const response = await ai.models.generateContent({
       model,
@@ -206,6 +229,7 @@ export async function runLlmTurn(params: {
     const rawCalls = response.functionCalls ?? [];
     const toolCalls: UnifiedToolCall[] = rawCalls.map((fc, idx) => ({
       id: fc.id || `call_${Date.now()}_${idx}`,
+      nativeId: fc.id || undefined,
       name: fc.name || '',
       args: (fc.args && typeof fc.args === 'object' ? fc.args : {}) as Record<string, unknown>,
     }));
@@ -251,6 +275,33 @@ export async function runLlmTurn(params: {
           });
         }
         return { role: 'assistant', content: blocks };
+      }
+      if (m.role === 'user' && m.attachments?.length) {
+        const blocks: Array<Record<string, unknown>> = [];
+        for (const att of m.attachments) {
+          if (!att.base64Data) continue;
+          if (att.mimeType.startsWith('image/')) {
+            blocks.push({
+              type: 'image',
+              source: {
+                type: 'base64',
+                media_type: att.mimeType,
+                data: att.base64Data,
+              },
+            });
+          } else if (att.mimeType === 'application/pdf') {
+            blocks.push({
+              type: 'document',
+              source: {
+                type: 'base64',
+                media_type: 'application/pdf',
+                data: att.base64Data,
+              },
+            });
+          }
+        }
+        blocks.push({ type: 'text', text: m.content });
+        return { role: 'user', content: blocks };
       }
       return { role: m.role, content: m.content };
     });
@@ -336,6 +387,20 @@ export async function runLlmTurn(params: {
             },
           })),
         };
+      }
+      if (m.role === 'user' && m.attachments?.length) {
+        const imageParts = m.attachments
+          .filter((att) => att.base64Data && att.mimeType.startsWith('image/'))
+          .map((att) => ({
+            type: 'image_url',
+            image_url: { url: `data:${att.mimeType};base64,${att.base64Data}` },
+          }));
+        if (imageParts.length > 0) {
+          return {
+            role: 'user',
+            content: [{ type: 'text', text: m.content }, ...imageParts],
+          };
+        }
       }
       return { role: m.role, content: m.content };
     }),

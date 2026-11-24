@@ -1,6 +1,6 @@
 import crypto from 'crypto';
 import type { Express, Request, Response } from 'express';
-import { AuthenticatedRequest, requireFirebaseAuth } from './auth.ts';
+import { type AuthenticatedRequest, requireFirebaseAuth } from './auth.ts';
 import { encryptVaultSecret } from './vaultCrypto.ts';
 
 interface PendingOAuthState {

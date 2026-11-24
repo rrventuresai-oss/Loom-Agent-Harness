@@ -1,19 +1,137 @@
 import crypto from 'crypto';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 
-// Derive 32-byte AES-256 key from VAULT_ENCRYPTION_KEY env var if configured;
-// otherwise use a process-scoped cryptographically random key in memory.
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const WORKSPACE_ROOT = path.resolve(__dirname, '..');
+const LOCAL_KEY_FILE = path.join(WORKSPACE_ROOT, '.vault-local.key');
+
+export type VaultKeySource =
+  | 'env_vault_key'
+  | 'derived_server_secret'
+  | 'local_key_file'
+  | 'ephemeral';
+
+// Last-resort in-memory fallback only if neither env var exists and filesystem is read-only.
 const EPHEMERAL_FALLBACK_KEY = crypto.randomBytes(32);
 
-export function isPersistentVaultKeyConfigured(): boolean {
-  return Boolean(process.env.VAULT_ENCRYPTION_KEY && process.env.VAULT_ENCRYPTION_KEY.trim().length >= 16);
+let cachedWorkspaceSalt: string | null = null;
+let cachedLocalFileKey: Buffer | null | undefined = undefined;
+
+function getWorkspaceSalt(): string {
+  if (cachedWorkspaceSalt) return cachedWorkspaceSalt;
+  try {
+    const configPath = path.join(WORKSPACE_ROOT, 'firebase-applet-config.json');
+    if (fs.existsSync(configPath)) {
+      const parsed = JSON.parse(fs.readFileSync(configPath, 'utf8')) as {
+        projectId?: string;
+        firestoreDatabaseId?: string;
+      };
+      const projectId = (parsed.projectId || 'default-project').trim();
+      const dbId = (parsed.firestoreDatabaseId || '(default)').trim();
+      cachedWorkspaceSalt = `loom-vault-salt:v1:${projectId}:${dbId}`;
+      return cachedWorkspaceSalt;
+    }
+  } catch {
+    // Fall back to default workspace salt
+  }
+  cachedWorkspaceSalt = 'loom-vault-salt:v1:default';
+  return cachedWorkspaceSalt;
 }
 
-function getVaultMasterKey(): Buffer {
+function getEnvVaultKey(): Buffer | null {
   const configured = process.env.VAULT_ENCRYPTION_KEY?.trim();
   if (configured && configured.length >= 16) {
     return crypto.createHash('sha256').update(configured, 'utf8').digest();
   }
+  return null;
+}
+
+function getDerivedServerSecretKey(): Buffer | null {
+  const serverSecret = process.env.GEMINI_API_KEY?.trim();
+  if (!serverSecret || serverSecret.length < 12) return null;
+  const derived = crypto.hkdfSync(
+    'sha256',
+    Buffer.from(serverSecret, 'utf8'),
+    Buffer.from(getWorkspaceSalt(), 'utf8'),
+    Buffer.from('loom-vault-master-key-v1', 'utf8'),
+    32
+  );
+  return Buffer.from(derived);
+}
+
+function getOrCreateLocalFileKey(createIfMissing: boolean): Buffer | null {
+  if (cachedLocalFileKey !== undefined && (cachedLocalFileKey !== null || !createIfMissing)) {
+    return cachedLocalFileKey;
+  }
+  try {
+    if (fs.existsSync(LOCAL_KEY_FILE)) {
+      const hex = fs.readFileSync(LOCAL_KEY_FILE, 'utf8').trim();
+      if (/^[0-9a-fA-F]{64}$/.test(hex)) {
+        cachedLocalFileKey = Buffer.from(hex, 'hex');
+        return cachedLocalFileKey;
+      }
+    }
+    if (!createIfMissing) {
+      return null;
+    }
+    const generated = crypto.randomBytes(32);
+    fs.writeFileSync(LOCAL_KEY_FILE, `${generated.toString('hex')}\n`, { mode: 0o600 });
+    cachedLocalFileKey = generated;
+    return cachedLocalFileKey;
+  } catch {
+    if (createIfMissing) {
+      cachedLocalFileKey = null;
+    }
+    return null;
+  }
+}
+
+export function getVaultKeySource(): VaultKeySource {
+  if (getEnvVaultKey()) return 'env_vault_key';
+  if (getDerivedServerSecretKey()) return 'derived_server_secret';
+  if (getOrCreateLocalFileKey(true)) return 'local_key_file';
+  return 'ephemeral';
+}
+
+export function isPersistentVaultKeyConfigured(): boolean {
+  return getVaultKeySource() !== 'ephemeral';
+}
+
+function getPrimaryVaultMasterKey(): Buffer {
+  const envKey = getEnvVaultKey();
+  if (envKey) return envKey;
+
+  const derivedKey = getDerivedServerSecretKey();
+  if (derivedKey) return derivedKey;
+
+  const fileKey = getOrCreateLocalFileKey(true);
+  if (fileKey) return fileKey;
+
   return EPHEMERAL_FALLBACK_KEY;
+}
+
+function getDecryptionCandidateKeys(): Buffer[] {
+  const candidates: Buffer[] = [];
+  const seen = new Set<string>();
+  const add = (buf: Buffer | null) => {
+    if (!buf) return;
+    const hex = buf.toString('hex');
+    if (seen.has(hex)) return;
+    seen.add(hex);
+    candidates.push(buf);
+  };
+
+  // Try highest-priority persistent keys first, then secondary persistent keys
+  // so adding VAULT_ENCRYPTION_KEY later does not break previously saved credentials.
+  add(getEnvVaultKey());
+  add(getDerivedServerSecretKey());
+  add(getOrCreateLocalFileKey(false));
+  add(EPHEMERAL_FALLBACK_KEY);
+
+  return candidates;
 }
 
 export interface EncryptedBlob {
@@ -34,7 +152,7 @@ export function maskSecret(secret: string): string {
 }
 
 export function encryptVaultSecret(plaintext: string, ownerUid: string): EncryptedBlob {
-  const key = getVaultMasterKey();
+  const key = getPrimaryVaultMasterKey();
   const iv = crypto.randomBytes(12);
   const cipher = crypto.createCipheriv('aes-256-gcm', key, iv);
   cipher.setAAD(Buffer.from(ownerUid, 'utf8'));
@@ -54,21 +172,25 @@ export function decryptVaultSecret(
   blob: { ciphertext: string; iv: string; authTag: string },
   ownerUid: string
 ): string {
-  const key = getVaultMasterKey();
   const iv = Buffer.from(blob.iv, 'base64');
   const authTag = Buffer.from(blob.authTag, 'base64');
   const ciphertext = Buffer.from(blob.ciphertext, 'base64');
+  const aad = Buffer.from(ownerUid, 'utf8');
 
-  const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-  decipher.setAAD(Buffer.from(ownerUid, 'utf8'));
-  decipher.setAuthTag(authTag);
-
-  try {
-    const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-    return decrypted.toString('utf8');
-  } catch {
-    throw new Error(
-      'Unable to decrypt vault credential. If the server restarted without VAULT_ENCRYPTION_KEY configured, re-save this credential in Connector Vault.'
-    );
+  const candidates = getDecryptionCandidateKeys();
+  for (const key of candidates) {
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAAD(aad);
+      decipher.setAuthTag(authTag);
+      const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+      return decrypted.toString('utf8');
+    } catch {
+      // Try next candidate key
+    }
   }
+
+  throw new Error(
+    'Unable to decrypt vault credential. This secret was encrypted with an older session key — re-save it once in Connector Vault so it persists across restarts.'
+  );
 }

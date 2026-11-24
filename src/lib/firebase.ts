@@ -1,4 +1,4 @@
-import { initializeApp } from 'firebase/app';
+import { getApps, initializeApp } from 'firebase/app';
 import {
   GoogleAuthProvider,
   type User,
@@ -9,22 +9,53 @@ import {
 } from 'firebase/auth';
 import { doc, getDocFromServer, getFirestore } from 'firebase/firestore';
 import firebaseConfig from '../../firebase-applet-config.json';
+import { ALL_GOOGLE_WORKSPACE_SCOPES } from '../types/loom';
 
-export const SCOPES = ['https://www.googleapis.com/auth/drive.file'];
+export const SCOPES = [...ALL_GOOGLE_WORKSPACE_SCOPES];
+export const ALLOWED_EMAIL = 'joshjreed1@gmail.com';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
 export const auth = getAuth(app);
 
+// Isolated secondary Firebase Auth instance solely for obtaining short-lived OAuth tokens
+// for additional Google Workspace accounts without affecting the primary app owner session.
+const WORKSPACE_CONNECTOR_APP_NAME = 'loom_workspace_connector';
+function getWorkspaceConnectorAuth() {
+  const existing = getApps().find((a) => a.name === WORKSPACE_CONNECTOR_APP_NAME);
+  const secondaryApp = existing || initializeApp(firebaseConfig, WORKSPACE_CONNECTOR_APP_NAME);
+  return getAuth(secondaryApp);
+}
+
 const googleProvider = new GoogleAuthProvider();
 for (const scope of SCOPES) {
   googleProvider.addScope(scope);
 }
-googleProvider.setCustomParameters({ prompt: 'select_account' });
+googleProvider.setCustomParameters({
+  login_hint: ALLOWED_EMAIL,
+});
 
-// In-memory ONLY cache for Google Drive OAuth access token (never stored in localStorage/sessionStorage)
+// In-memory ONLY cache for primary Google OAuth access token (never stored in localStorage/sessionStorage)
 let cachedDriveAccessToken: string | null = null;
 let isSigningIn = false;
+const clearListeners = new Set<() => void>();
+
+export function onWorkspaceSessionClear(listener: () => void): () => void {
+  clearListeners.add(listener);
+  return () => {
+    clearListeners.delete(listener);
+  };
+}
+
+function notifyWorkspaceSessionClear() {
+  for (const listener of clearListeners) {
+    try {
+      listener();
+    } catch {
+      // Ignore cleanup listener errors
+    }
+  }
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -89,16 +120,33 @@ async function testConnection() {
 }
 void testConnection();
 
+function isAuthorizedUser(user: User | null): user is User {
+  return Boolean(
+    user &&
+      user.emailVerified &&
+      user.email &&
+      user.email.toLowerCase() === ALLOWED_EMAIL
+  );
+}
+
 export function subscribeAuthState(
   onChange: (state: { user: User | null; driveAccessToken: string | null; ready: boolean }) => void
 ) {
   return onAuthStateChanged(auth, (user) => {
     if (!user) {
       cachedDriveAccessToken = null;
+      notifyWorkspaceSessionClear();
       onChange({ user: null, driveAccessToken: null, ready: true });
       return;
     }
     if (!isSigningIn) {
+      if (!isAuthorizedUser(user)) {
+        cachedDriveAccessToken = null;
+        notifyWorkspaceSessionClear();
+        void signOut(auth);
+        onChange({ user: null, driveAccessToken: null, ready: true });
+        return;
+      }
       onChange({ user, driveAccessToken: cachedDriveAccessToken, ready: true });
     }
   });
@@ -111,11 +159,71 @@ export async function signInWithGoogleWorkspace(): Promise<{
   try {
     isSigningIn = true;
     const result = await signInWithPopup(auth, googleProvider);
+    if (!isAuthorizedUser(result.user)) {
+      cachedDriveAccessToken = null;
+      notifyWorkspaceSessionClear();
+      await signOut(auth);
+      throw new Error(`Access denied. This workspace is restricted to ${ALLOWED_EMAIL}.`);
+    }
     const credential = GoogleAuthProvider.credentialFromResult(result);
     cachedDriveAccessToken = credential?.accessToken ?? null;
     return { user: result.user, driveAccessToken: cachedDriveAccessToken };
   } finally {
     isSigningIn = false;
+  }
+}
+
+/**
+ * Authorizes an additional (or refreshed) Google Workspace account via popup without
+ * replacing the primary Firebase App owner session. Access token stays in memory only.
+ */
+export async function authorizeAdditionalGoogleWorkspaceAccount(params: {
+  scopes: string[];
+  loginHint?: string;
+  forceAccountChooser?: boolean;
+}): Promise<{
+  email: string;
+  displayName: string;
+  accessToken: string;
+  scopes: string[];
+}> {
+  const requestedScopes =
+    params.scopes.length > 0 ? Array.from(new Set(params.scopes)) : [...SCOPES];
+
+  const provider = new GoogleAuthProvider();
+  for (const scope of requestedScopes) {
+    provider.addScope(scope);
+  }
+  const customParams: Record<string, string> = {};
+  if (params.loginHint && !params.forceAccountChooser) {
+    // Streamlined reconnect for an already-authorized Workspace account (no forced re-consent screen)
+    customParams.login_hint = params.loginHint;
+  } else {
+    customParams.prompt = 'select_account';
+    if (params.loginHint) {
+      customParams.login_hint = params.loginHint;
+    }
+  }
+  provider.setCustomParameters(customParams);
+
+  const connectorAuth = getWorkspaceConnectorAuth();
+  try {
+    const result = await signInWithPopup(connectorAuth, provider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    const accessToken = credential?.accessToken;
+    if (!accessToken) {
+      throw new Error('Google sign-in completed, but no Workspace access token was returned.');
+    }
+    const email = result.user.email || result.user.providerData?.[0]?.email || 'workspace-user';
+    const displayName = result.user.displayName || email;
+    return {
+      email,
+      displayName,
+      accessToken,
+      scopes: requestedScopes,
+    };
+  } finally {
+    await signOut(connectorAuth).catch(() => {});
   }
 }
 
@@ -129,6 +237,7 @@ export function clearCachedDriveAccessToken(): void {
 
 export async function logoutUser(): Promise<void> {
   cachedDriveAccessToken = null;
+  notifyWorkspaceSessionClear();
   await signOut(auth);
 }
 

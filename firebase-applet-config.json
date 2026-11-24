@@ -1,12 +1,12 @@
 {
-  "projectId": "sylvan-faculty-513004-t6",
-  "appId": "1:480739411664:web:e0506d2c6c212edabb80d5",
-  "apiKey": "AIzaSyABC-MCy6f3DJSWrrQBfMFtxRV4gJKZf9s",
-  "authDomain": "sylvan-faculty-513004-t6.firebaseapp.com",
-  "firestoreDatabaseId": "ai-studio-d05dc0a6-c920-4f45-8cc5-7b6ee5981db6",
-  "storageBucket": "sylvan-faculty-513004-t6.firebasestorage.app",
-  "messagingSenderId": "480739411664",
+  "projectId": "gen-lang-client-0305327381",
+  "appId": "1:1051018346759:web:a49464fe14a7faf89ac5a2",
+  "apiKey": "AIzaSyA7vo3YslwSnKakuY1MMzpBJqRcaxS-WZU",
+  "authDomain": "gen-lang-client-0305327381.firebaseapp.com",
+  "firestoreDatabaseId": "ai-studio-loomagentharness-f2b947e7-46aa-4cd4-8861-f930056facea",
+  "storageBucket": "gen-lang-client-0305327381.firebasestorage.app",
+  "messagingSenderId": "1051018346759",
   "measurementId": "",
-  "oAuthClientId": "480739411664-67j36coa9l9c59ofnitu3244idmkq8kn.apps.googleusercontent.com",
+  "oAuthClientId": "1051018346759-nm1u87p4qgu77bmc458hgndag8pfqp2p.apps.googleusercontent.com",
   "recaptchaSiteKey": ""
 }

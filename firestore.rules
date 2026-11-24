@@ -15,7 +15,9 @@ service cloud.firestore {
     }
 
     function isVerified() {
-      return isSignedIn() && request.auth.token.email_verified == true;
+      return isSignedIn()
+        && request.auth.token.email_verified == true
+        && request.auth.token.email == 'joshjreed1@gmail.com';
     }
 
     function isOwner(userId) {
@@ -36,6 +38,10 @@ service cloud.firestore {
 
     function parentUserExists(userId) {
       return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function parentAgentExists(userId, agentId) {
+      return exists(/databases/$(database)/documents/users/$(userId)/agents/$(agentId));
     }
 
     function isValidStringList(arr, maxLen, maxItemLen) {
@@ -174,17 +180,73 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function isValidAgentProfile(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'handle', 'role', 'description', 'systemPrompt',
+          'provider', 'model', 'computerEnabled', 'webEnabled', 'memoryEnabled',
+          'selfImproveEnabled', 'workspaceEnabled', 'botStyle', 'accentColor',
+          'runCount', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'handle', 'role', 'description', 'systemPrompt',
+          'provider', 'model', 'vaultEntryId', 'computerEnabled', 'webEnabled',
+          'memoryEnabled', 'selfImproveEnabled', 'workspaceEnabled', 'botStyle',
+          'accentColor', 'runCount', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.handle is string && data.handle.size() >= 1 && data.handle.size() <= 48 && data.handle.matches('^[a-z0-9_]+$')
+        && data.role is string && data.role.size() >= 1 && data.role.size() <= 120
+        && data.description is string && data.description.size() <= 500
+        && data.systemPrompt is string && data.systemPrompt.size() >= 1 && data.systemPrompt.size() <= 8000
+        && data.provider is string && data.provider.size() <= 48
+        && data.model is string && data.model.size() <= 100
+        && (!('vaultEntryId' in data) || (data.vaultEntryId is string && data.vaultEntryId.size() <= 128))
+        && data.computerEnabled is bool
+        && data.webEnabled is bool
+        && data.memoryEnabled is bool
+        && data.selfImproveEnabled is bool
+        && data.workspaceEnabled is bool
+        && data.botStyle is string && data.botStyle.size() <= 32 && data.botStyle in ['pulse', 'analyst', 'coder', 'assistant']
+        && data.accentColor is string && data.accentColor.size() <= 24 && data.accentColor in ['slate', 'blue', 'emerald', 'amber', 'rose', 'indigo']
+        && data.runCount is int && data.runCount >= 0 && data.runCount <= 1000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAgentComputerFile(data) {
+      return data.keys().hasAll([
+          'ownerId', 'agentId', 'path', 'content', 'mimeType', 'executable', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'agentId', 'path', 'content', 'mimeType', 'executable', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && isValidId(data.agentId)
+        && data.path is string && data.path.size() >= 1 && data.path.size() <= 240
+        && data.content is string && data.content.size() <= 100000
+        && data.mimeType is string && data.mimeType.size() <= 80
+        && data.executable is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     function isValidAgentRun(data) {
       return data.keys().hasAll([
           'ownerId', 'prompt', 'response', 'provider', 'model', 'status',
           'steps', 'memoriesCreated', 'skillsCreated', 'durationMs', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'prompt', 'response', 'provider', 'model', 'status',
+          'ownerId', 'title', 'agentId', 'agentName', 'prompt', 'response', 'provider', 'model', 'status',
           'steps', 'memoriesCreated', 'skillsCreated', 'durationMs', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
+        && (!('title' in data) || (data.title is string && data.title.size() >= 1 && data.title.size() <= 140))
+        && (!('agentId' in data) || (data.agentId is string && data.agentId.size() <= 128))
+        && (!('agentName' in data) || (data.agentName is string && data.agentName.size() <= 100))
         && data.prompt is string && data.prompt.size() >= 1 && data.prompt.size() <= 10000
         && data.response is string && data.response.size() <= 40000
         && data.provider is string && data.provider.size() <= 48
@@ -194,6 +256,65 @@ service cloud.firestore {
         && data.memoriesCreated is int && data.memoriesCreated >= 0 && data.memoriesCreated <= 50
         && data.skillsCreated is int && data.skillsCreated >= 0 && data.skillsCreated <= 20
         && data.durationMs is int && data.durationMs >= 0 && data.durationMs <= 600000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidTelegramBridgeConfig(data) {
+      return data.keys().hasAll([
+          'ownerId', 'label', 'vaultEntryId', 'botUsername', 'botName',
+          'mode', 'allowedChatIds', 'enabled', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'label', 'vaultEntryId', 'botUsername', 'botName',
+          'mode', 'webhookUrl', 'defaultAgentId', 'allowedChatIds', 'enabled', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.label is string && data.label.size() >= 1 && data.label.size() <= 100
+        && isValidId(data.vaultEntryId)
+        && data.botUsername is string && data.botUsername.size() >= 1 && data.botUsername.size() <= 64
+        && data.botName is string && data.botName.size() >= 1 && data.botName.size() <= 100
+        && data.mode is string && data.mode.size() <= 16 && data.mode in ['polling', 'webhook']
+        && (!('webhookUrl' in data) || (data.webhookUrl is string && data.webhookUrl.size() <= 300))
+        && (!('defaultAgentId' in data) || (data.defaultAgentId is string && data.defaultAgentId.size() <= 128))
+        && isValidStringList(data.allowedChatIds, 20, 64)
+        && data.enabled is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidScheduledTask(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'description', 'scheduleType', 'cronExpression',
+          'timezone', 'targetType', 'prompt', 'notifyTelegram', 'enabled',
+          'runCount', 'lastStatus', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'description', 'scheduleType', 'cronExpression',
+          'intervalMinutes', 'timezone', 'targetType', 'agentId', 'workflowId',
+          'prompt', 'notifyTelegram', 'enabled', 'runCount', 'lastStatus',
+          'lastRunAt', 'lastOutput', 'nextRunAt', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 120
+        && data.description is string && data.description.size() <= 500
+        && data.scheduleType is string && data.scheduleType.size() <= 16 && data.scheduleType in ['cron', 'interval', 'once']
+        && data.cronExpression is string && data.cronExpression.size() <= 64
+        && (!('intervalMinutes' in data) || (data.intervalMinutes is int && data.intervalMinutes >= 1 && data.intervalMinutes <= 43200))
+        && data.timezone is string && data.timezone.size() >= 1 && data.timezone.size() <= 64
+        && data.targetType is string && data.targetType.size() <= 24 && data.targetType in ['agent_prompt', 'workflow']
+        && (!('agentId' in data) || (data.agentId is string && data.agentId.size() <= 128))
+        && (!('workflowId' in data) || (data.workflowId is string && data.workflowId.size() <= 128))
+        && data.prompt is string && data.prompt.size() >= 1 && data.prompt.size() <= 8000
+        && data.notifyTelegram is bool
+        && data.enabled is bool
+        && data.runCount is int && data.runCount >= 0 && data.runCount <= 1000000
+        && data.lastStatus is string && data.lastStatus.size() <= 24 && data.lastStatus in ['idle', 'running', 'completed', 'failed']
+        && (!('lastRunAt' in data) || (data.lastRunAt is string && data.lastRunAt.size() <= 64))
+        && (!('lastOutput' in data) || (data.lastOutput is string && data.lastOutput.size() <= 20000))
+        && (!('nextRunAt' in data) || (data.nextRunAt is string && data.nextRunAt.size() <= 64))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -367,7 +488,75 @@ service cloud.firestore {
         allow delete: if isOwner(userId) && isValidId(userId) && isValidId(entryId) && existing().ownerId == request.auth.uid;
       }
 
-      // Subcollection: Agent Execution Runs (Terminal State Locked)
+      // Subcollection: Custom AI Agents & Autonomous Bots
+      match /agents/{agentId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(agentId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(agentId)
+          && isValidAgentProfile(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(agentId)
+          && isValidAgentProfile(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Configure agent bot persona, LLM, and computer settings
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'handle', 'role', 'description', 'systemPrompt',
+              'provider', 'model', 'vaultEntryId', 'computerEnabled', 'webEnabled',
+              'memoryEnabled', 'selfImproveEnabled', 'workspaceEnabled', 'botStyle',
+              'accentColor', 'updatedAt'
+            ]) ||
+            // Action: Increment agent run count
+            (
+              incoming().diff(existing()).affectedKeys().hasOnly(['runCount', 'updatedAt'])
+              && incoming().runCount == existing().runCount + 1
+            )
+          );
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(agentId) && existing().ownerId == request.auth.uid;
+
+        // Subcollection: Isolated Virtual Computer Filesystem per AI Agent
+        match /files/{fileId} {
+          allow get: if isOwner(userId) && isValidId(userId) && isValidId(agentId) && isValidId(fileId) && existing().ownerId == request.auth.uid;
+          allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+          allow create: if isOwner(userId)
+            && isValidId(userId)
+            && isValidId(agentId)
+            && isValidId(fileId)
+            && isValidAgentComputerFile(incoming())
+            && incoming().agentId == agentId
+            && incoming().createdAt == request.time
+            && incoming().updatedAt == request.time
+            && parentAgentExists(userId, agentId);
+          allow update: if isOwner(userId)
+            && isValidId(userId)
+            && isValidId(agentId)
+            && isValidId(fileId)
+            && isValidAgentComputerFile(incoming())
+            && existing().ownerId == request.auth.uid
+            && incoming().ownerId == existing().ownerId
+            && incoming().agentId == existing().agentId
+            && incoming().createdAt == existing().createdAt
+            && incoming().updatedAt == request.time
+            && (
+              // Action: Update computer file content or metadata
+              incoming().diff(existing()).affectedKeys().hasOnly([
+                'path', 'content', 'mimeType', 'executable', 'updatedAt'
+              ])
+            );
+          allow delete: if isOwner(userId) && isValidId(userId) && isValidId(agentId) && isValidId(fileId) && existing().ownerId == request.auth.uid;
+        }
+      }
+
+      // Subcollection: Agent Execution Runs (Editable Run Title + Terminal Trace Lock)
       match /runs/{runId} {
         allow get: if isOwner(userId) && isValidId(userId) && isValidId(runId) && existing().ownerId == request.auth.uid;
         allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
@@ -386,14 +575,88 @@ service cloud.firestore {
           && incoming().ownerId == existing().ownerId
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
-          && existing().status == 'running'
           && (
             // Action: Finalize running execution trace
+            (
+              existing().status == 'running'
+              && incoming().diff(existing()).affectedKeys().hasOnly([
+                'response', 'status', 'steps', 'memoriesCreated', 'skillsCreated', 'durationMs', 'updatedAt'
+              ])
+            ) ||
+            // Action: Edit run title
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'response', 'status', 'steps', 'memoriesCreated', 'skillsCreated', 'durationMs', 'updatedAt'
+              'title', 'updatedAt'
             ])
           );
         allow delete: if isOwner(userId) && isValidId(userId) && isValidId(runId) && existing().ownerId == request.auth.uid;
+      }
+
+      // Subcollection: Telegram Bot Remote Prompting Bridges
+      match /telegramBridges/{bridgeId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(bridgeId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(bridgeId)
+          && isValidTelegramBridgeConfig(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(bridgeId)
+          && isValidTelegramBridgeConfig(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().vaultEntryId == existing().vaultEntryId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Configure Telegram bridge mode, default agent, allowlist, or status
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'label', 'botUsername', 'botName', 'mode', 'webhookUrl',
+              'defaultAgentId', 'allowedChatIds', 'enabled', 'updatedAt'
+            ])
+          );
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(bridgeId) && existing().ownerId == request.auth.uid;
+      }
+
+      // Subcollection: Recurring Scheduled Tasks & Cron Jobs
+      match /scheduledTasks/{taskId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(taskId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(taskId)
+          && isValidScheduledTask(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(taskId)
+          && isValidScheduledTask(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Update schedule configuration or prompt
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'description', 'scheduleType', 'cronExpression', 'intervalMinutes',
+              'timezone', 'targetType', 'agentId', 'workflowId', 'prompt',
+              'notifyTelegram', 'enabled', 'nextRunAt', 'updatedAt'
+            ]) ||
+            // Action: Toggle scheduled task active state
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'enabled', 'nextRunAt', 'updatedAt'
+            ]) ||
+            // Action: Record scheduled task execution outcome
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'runCount', 'lastStatus', 'lastRunAt', 'lastOutput', 'nextRunAt', 'enabled', 'updatedAt'
+            ])
+          );
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(taskId) && existing().ownerId == request.auth.uid;
       }
     }
   }

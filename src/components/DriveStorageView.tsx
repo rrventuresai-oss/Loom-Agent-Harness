@@ -1,9 +1,13 @@
-import { Eye, FilePlus, FolderSync, RefreshCw, Trash2, X } from 'lucide-react';
+import { Eye, FilePlus, FolderSync, RefreshCw, Trash2, Users, X } from 'lucide-react';
 import { useState } from 'react';
-import type { DriveFileRecord, StorageMode } from '../types/loom';
+import type { DriveFileRecord, GoogleWorkspaceRuntimeConnection, StorageMode } from '../types/loom';
 
 interface DriveStorageViewProps {
   driveConnected: boolean;
+  driveAccounts: GoogleWorkspaceRuntimeConnection[];
+  selectedDriveAccountId: string;
+  onSelectDriveAccount: (accountId: string) => void;
+  onManageWorkspaceAccounts: () => void;
   storageMode: StorageMode;
   folderName: string;
   files: DriveFileRecord[];
@@ -27,6 +31,10 @@ function formatBytes(raw?: string): string {
 
 export function DriveStorageView({
   driveConnected,
+  driveAccounts,
+  selectedDriveAccountId,
+  onSelectDriveAccount,
+  onManageWorkspaceAccounts,
   storageMode,
   folderName,
   files,
@@ -108,6 +116,40 @@ export function DriveStorageView({
           </div>
         </div>
 
+        {/* Connected Google Workspace Account Selector */}
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-1 border-t border-slate-100 dark:border-slate-800/80">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <span className="text-xs font-medium text-slate-600 dark:text-slate-400">
+              Active Drive Account:
+            </span>
+            {driveAccounts.length > 0 ? (
+              <select
+                aria-label="Select Google Drive account"
+                value={selectedDriveAccountId}
+                onChange={(e) => onSelectDriveAccount(e.target.value)}
+                className="h-8 px-2.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+              >
+                {driveAccounts.map((acc) => (
+                  <option key={acc.id} value={acc.id}>
+                    {acc.label} ({acc.email})
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <span className="text-xs text-slate-500">None active</span>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={onManageWorkspaceAccounts}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+          >
+            <Users className="w-3.5 h-3.5" />
+            <span>Add / Manage Google Accounts</span>
+          </button>
+        </div>
+
         {!driveConnected ? (
           <div className="p-5 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-4">
             <div className="space-y-1">
@@ -115,7 +157,7 @@ export function DriveStorageView({
                 Google Drive session needs authorization
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                For security, Drive access tokens are kept only in memory and clear on page reload. Sign in with Google again to browse or sync your Drive workspace.
+                For security, Google Workspace access tokens are kept only in memory and clear on page reload. Sign in with Google again to browse or sync your Drive workspace.
               </p>
             </div>
             <button
@@ -123,7 +165,7 @@ export function DriveStorageView({
               onClick={onReconnectDrive}
               className="px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 whitespace-nowrap"
             >
-              Authorize Google Drive
+              Authorize Google Workspace
             </button>
           </div>
         ) : (

@@ -1,21 +1,54 @@
-import { CheckCircle2, ExternalLink, KeyRound, Lock, Plus, RefreshCw, ShieldAlert, Trash2, X } from 'lucide-react';
+import {
+  CheckCircle2,
+  ExternalLink,
+  Globe,
+  KeyRound,
+  Lock,
+  Plus,
+  RefreshCw,
+  ShieldAlert,
+  Trash2,
+  UserPlus,
+  X,
+} from 'lucide-react';
+import { MessageSquare } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { authenticatedApiFetch } from '../lib/apiClient';
 import {
+  type AgentProfile,
+  GOOGLE_WORKSPACE_SERVICE_OPTIONS,
+  type GoogleWorkspaceRuntimeConnection,
+  type GoogleWorkspaceServiceId,
   LLM_PROVIDER_CATALOG,
   TOOL_CONNECTOR_CATALOG,
+  type TelegramBridgeConfig,
+  type TelegramBridgeMode,
+  type TelegramBridgeRuntimeStatus,
   type VaultAuthMethod,
   type VaultCategory,
   type VaultEntry,
   type VaultStatus,
 } from '../types/loom';
+import { TelegramBridgePanel } from './TelegramBridgePanel';
 
 interface VaultViewProps {
   vaultEntries: VaultEntry[];
   builtInGeminiReady: boolean;
   persistentVaultKeyConfigured: boolean;
+  primaryEmail: string;
   driveConnected: boolean;
+  activeWorkspaceConnections: GoogleWorkspaceRuntimeConnection[];
+  agents: AgentProfile[];
+  telegramBridge: TelegramBridgeConfig | null;
+  telegramRuntimeStatus: TelegramBridgeRuntimeStatus | null;
+  telegramAutoResumeError?: string | null;
+  initialTab?: 'llm' | 'tool' | 'telegram';
   onReconnectDrive: () => void;
+  onAddGoogleWorkspaceConnection: (params: {
+    label: string;
+    scopes: string[];
+  }) => Promise<void>;
+  onReconnectGoogleWorkspaceEntry: (entry: VaultEntry) => Promise<void>;
   onCreateVaultEntry: (input: {
     label: string;
     provider: string;
@@ -29,9 +62,34 @@ interface VaultViewProps {
     authTag: string;
     status: VaultStatus;
     accountHandle?: string;
+    scopes?: string[];
   }) => Promise<string>;
+  onRotateVaultEntrySecret: (entry: VaultEntry, newSecret: string) => Promise<void>;
   onUpdateVaultStatus: (entryId: string, status: VaultStatus) => Promise<void>;
   onRequestDeleteVaultEntry: (entry: VaultEntry) => void;
+  onLinkTelegramBot: (params: {
+    botToken: string;
+    botUsername: string;
+    botName: string;
+    mode: TelegramBridgeMode;
+    defaultAgentId?: string;
+    allowedChatIds: string[];
+  }) => Promise<void>;
+  onUpdateTelegramBotToken: (bridge: TelegramBridgeConfig, newToken: string) => Promise<void>;
+  onStartTelegramBridge: (bridge: TelegramBridgeConfig) => Promise<void>;
+  onStopTelegramBridge: (bridge: TelegramBridgeConfig) => Promise<void>;
+  onUpdateTelegramBridge: (
+    bridgeId: string,
+    updates: {
+      mode?: TelegramBridgeMode;
+      defaultAgentId?: string;
+      allowedChatIds?: string[];
+      enabled?: boolean;
+      webhookUrl?: string;
+    }
+  ) => Promise<void>;
+  onRotateTelegramPairingCode: () => Promise<void>;
+  onRequestUnlinkTelegramBridge: (bridge: TelegramBridgeConfig) => void;
 }
 
 interface OAuthProviderMeta {
@@ -41,19 +99,66 @@ interface OAuthProviderMeta {
   note?: string;
 }
 
+function summarizeWorkspaceScopes(scopes?: string[]): string {
+  if (!scopes || scopes.length === 0) return 'Drive';
+  const labels: string[] = [];
+  if (scopes.some((s) => s.includes('drive'))) labels.push('Drive');
+  if (scopes.some((s) => s.includes('gmail'))) labels.push('Gmail');
+  if (scopes.some((s) => s.includes('calendar'))) labels.push('Calendar');
+  if (scopes.some((s) => s.includes('documents'))) labels.push('Docs');
+  if (scopes.some((s) => s.includes('spreadsheets'))) labels.push('Sheets');
+  return labels.length > 0 ? labels.join(' · ') : `${scopes.length} services`;
+}
+
 export function VaultView({
   vaultEntries,
   builtInGeminiReady,
   persistentVaultKeyConfigured,
+  primaryEmail,
   driveConnected,
+  activeWorkspaceConnections,
+  agents,
+  telegramBridge,
+  telegramRuntimeStatus,
+  telegramAutoResumeError,
+  initialTab,
   onReconnectDrive,
+  onAddGoogleWorkspaceConnection,
+  onReconnectGoogleWorkspaceEntry,
   onCreateVaultEntry,
+  onRotateVaultEntrySecret,
   onUpdateVaultStatus,
   onRequestDeleteVaultEntry,
+  onLinkTelegramBot,
+  onUpdateTelegramBotToken,
+  onStartTelegramBridge,
+  onStopTelegramBridge,
+  onUpdateTelegramBridge,
+  onRotateTelegramPairingCode,
+  onRequestUnlinkTelegramBridge,
 }: VaultViewProps) {
-  const [tab, setTab] = useState<'llm' | 'tool'>('llm');
+  const [tab, setTab] = useState<'llm' | 'tool' | 'telegram'>(initialTab || 'llm');
   const [oauthProviders, setOauthProviders] = useState<Record<string, OAuthProviderMeta>>({});
+  const [rotatingEntryId, setRotatingEntryId] = useState<string | null>(null);
+  const [rotatingSecretInput, setRotatingSecretInput] = useState('');
+  const [rotatingBusy, setRotatingBusy] = useState(false);
+
+  useEffect(() => {
+    if (initialTab) setTab(initialTab);
+  }, [initialTab]);
   const [callbackBaseUrl, setCallbackBaseUrl] = useState('');
+
+  // Add Google Workspace connection drawer
+  const [wsFormOpen, setWsFormOpen] = useState(false);
+  const [wsLabel, setWsLabel] = useState('Work Google Workspace');
+  const [wsServices, setWsServices] = useState<Record<GoogleWorkspaceServiceId, boolean>>({
+    drive: true,
+    gmail: true,
+    calendar: true,
+    docs: true,
+    sheets: true,
+  });
+  const [wsBusy, setWsBusy] = useState(false);
 
   // Manual connect modal / drawer
   const [connectingSpec, setConnectingSpec] = useState<{
@@ -69,6 +174,7 @@ export function VaultView({
   const [baseUrl, setBaseUrl] = useState('');
   const [defaultModel, setDefaultModel] = useState('');
   const [authMethod, setAuthMethod] = useState<VaultAuthMethod>('api_key');
+  const [publicNoAuth, setPublicNoAuth] = useState(false);
   const [secretValue, setSecretValue] = useState('');
   const [accountHandle, setAccountHandle] = useState('');
   const [saving, setSaving] = useState(false);
@@ -93,6 +199,53 @@ export function VaultView({
     })();
   }, []);
 
+  const workspaceEntries = vaultEntries.filter((e) => e.provider === 'google_workspace');
+  const otherVaultEntries = vaultEntries.filter((e) => e.provider !== 'google_workspace');
+
+  function toggleWsService(id: GoogleWorkspaceServiceId) {
+    setWsServices((prev) => ({ ...prev, [id]: !prev[id] }));
+  }
+
+  async function handleConnectNewWorkspaceAccount(e: React.FormEvent) {
+    e.preventDefault();
+    const chosenScopes = GOOGLE_WORKSPACE_SERVICE_OPTIONS.filter((opt) => wsServices[opt.id]).flatMap(
+      (opt) => opt.scopes
+    );
+    if (chosenScopes.length === 0) {
+      setError('Select at least one Google Workspace service to authorize.');
+      return;
+    }
+
+    setWsBusy(true);
+    setError(null);
+    try {
+      await onAddGoogleWorkspaceConnection({
+        label: wsLabel.trim() || 'Google Workspace Account',
+        scopes: chosenScopes,
+      });
+      setWsFormOpen(false);
+      setWsLabel('Google Workspace Account');
+      setOauthStatus('Connected Google Workspace account (session token held strictly in memory).');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to connect Google Workspace account.');
+    } finally {
+      setWsBusy(false);
+    }
+  }
+
+  async function handleReconnectEntry(entry: VaultEntry) {
+    setTestingId(entry.id);
+    setError(null);
+    try {
+      await onReconnectGoogleWorkspaceEntry(entry);
+      setOauthStatus(`Refreshed in-memory Workspace session for "${entry.label}".`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to refresh Workspace session.');
+    } finally {
+      setTestingId(null);
+    }
+  }
+
   function openManualConnect(spec: {
     provider: string;
     name: string;
@@ -113,6 +266,7 @@ export function VaultView({
     setBaseUrl(spec.baseUrl);
     setDefaultModel(spec.defaultModel || '');
     setAuthMethod('api_key');
+    setPublicNoAuth(false);
     setSecretValue('');
     setAccountHandle('');
     setError(null);
@@ -138,7 +292,9 @@ export function VaultView({
 
   async function handleSaveCredential(e: React.FormEvent) {
     e.preventDefault();
-    if (!connectingSpec || !secretValue.trim() || saving) return;
+    const effectiveSecret =
+      connectingSpec?.provider === 'web_http' && publicNoAuth ? '__NO_AUTH_PUBLIC__' : secretValue.trim();
+    if (!connectingSpec || !effectiveSecret || saving) return;
     setSaving(true);
     setError(null);
     try {
@@ -150,7 +306,7 @@ export function VaultView({
       }>('/api/vault/encrypt', {
         method: 'POST',
         body: {
-          secret: secretValue.trim(),
+          secret: effectiveSecret,
           baseUrl: baseUrl.trim(),
         },
       });
@@ -162,7 +318,7 @@ export function VaultView({
         authMethod,
         baseUrl: baseUrl.trim(),
         defaultModel: defaultModel.trim(),
-        maskedPreview: encrypted.maskedPreview,
+        maskedPreview: publicNoAuth ? 'Public endpoint (no auth)' : encrypted.maskedPreview,
         ciphertext: encrypted.ciphertext,
         iv: encrypted.iv,
         authTag: encrypted.authTag,
@@ -184,6 +340,38 @@ export function VaultView({
     setTestingId(entry.id);
     setError(null);
     try {
+      if (entry.provider === 'google_workspace') {
+        const active = activeWorkspaceConnections.find((c) => c.id === entry.id);
+        if (!active?.accessToken) {
+          setTestResults((prev) => ({
+            ...prev,
+            [entry.id]: {
+              ok: false,
+              latencyMs: 0,
+              message: 'No active session token in memory — click Reconnect above.',
+            },
+          }));
+          await onUpdateVaultStatus(entry.id, 'needs_reauth');
+          return;
+        }
+        const start = Date.now();
+        const checkRes = await fetch(
+          `https://www.googleapis.com/oauth2/v3/tokeninfo?access_token=${encodeURIComponent(active.accessToken)}`
+        );
+        const latencyMs = Date.now() - start;
+        const ok = checkRes.ok;
+        setTestResults((prev) => ({
+          ...prev,
+          [entry.id]: {
+            ok,
+            latencyMs,
+            message: ok ? `Session active for ${active.email}` : 'Session expired — click Reconnect.',
+          },
+        }));
+        await onUpdateVaultStatus(entry.id, ok ? 'connected' : 'needs_reauth');
+        return;
+      }
+
       const res = await authenticatedApiFetch<{ ok: boolean; latencyMs: number; message: string }>(
         '/api/vault/test',
         {
@@ -220,7 +408,7 @@ export function VaultView({
               Connector &amp; Login Vault
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 max-w-2xl leading-relaxed">
-              Connect LLMs and external tools via one-click account login or encrypted credentials. Secrets are encrypted server-side with AES-256-GCM bound to your Firebase user ID before storing in Firestore; plaintext values never return to the browser.
+              Connect LLMs, built-in Web/HTTP browsing, multiple Google Workspace accounts, and external API tools. Vault secrets are encrypted server-side with AES-256-GCM bound to your user ID; Google Workspace access tokens stay strictly in memory.
             </p>
           </div>
 
@@ -245,7 +433,22 @@ export function VaultView({
                   : 'text-slate-600 dark:text-slate-400'
               }`}
             >
-              External Tools
+              External Tools &amp; Web
+            </button>
+            <button
+              type="button"
+              onClick={() => setTab('telegram')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                tab === 'telegram'
+                  ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-slate-100 shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              <MessageSquare className="w-3.5 h-3.5" />
+              <span>Telegram Remote</span>
+              {telegramRuntimeStatus?.running && (
+                <span className="w-1.5 h-1.5 rounded-full bg-emerald-500" />
+              )}
             </button>
           </div>
         </div>
@@ -259,7 +462,7 @@ export function VaultView({
           </div>
         )}
 
-        {/* Built-in Native Connections */}
+        {/* Built-in Native Capabilities */}
         <div className="grid md:grid-cols-2 gap-4 pt-1">
           <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
             <div className="space-y-0.5">
@@ -278,19 +481,146 @@ export function VaultView({
 
           <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
             <div className="space-y-0.5">
+              <p className="text-sm font-semibold text-slate-900 dark:text-slate-100 flex items-center gap-1.5">
+                <Globe className="w-4 h-4 text-blue-600 dark:text-blue-400" />
+                <span>Web Browser &amp; HTTP Connector</span>
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
+                web_browse · http_request (installed)
+              </p>
+            </div>
+            <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1 whitespace-nowrap">
+              <CheckCircle2 className="w-3.5 h-3.5" />
+              <span>Installed</span>
+            </span>
+          </div>
+        </div>
+      </div>
+
+      {/* Multi-Account Google Workspace Connections */}
+      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+        <div className="px-5 py-4 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              Google Workspace Connections
+            </h3>
+            <p className="text-xs text-slate-500 dark:text-slate-400">
+              Connect multiple Google accounts across Drive, Gmail, Calendar, Docs, and Sheets. Access tokens remain strictly in memory for your active session.
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => {
+              setError(null);
+              setWsFormOpen((v) => !v);
+            }}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 whitespace-nowrap shrink-0"
+          >
+            <UserPlus className="w-3.5 h-3.5" />
+            <span>Add Google Workspace Connection</span>
+          </button>
+        </div>
+
+        {wsFormOpen && (
+          <form
+            onSubmit={handleConnectNewWorkspaceAccount}
+            className="p-5 border-b border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 space-y-4"
+          >
+            <div className="flex items-center justify-between">
+              <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                Authorize Another Google Workspace Account
+              </p>
+              <button
+                type="button"
+                onClick={() => setWsFormOpen(false)}
+                className="p-1 text-slate-400 hover:text-slate-900 dark:hover:text-slate-100"
+                aria-label="Close Workspace connection form"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                Connection Label
+              </label>
+              <input
+                type="text"
+                required
+                maxLength={100}
+                value={wsLabel}
+                onChange={(e) => setWsLabel(e.target.value)}
+                placeholder="e.g. Work Google Workspace, Team Drive, Client Account"
+                className="w-full max-w-md h-9 px-3 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900"
+              />
+            </div>
+
+            <div className="space-y-2">
+              <p className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                Workspace Services to Grant
+              </p>
+              <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                {GOOGLE_WORKSPACE_SERVICE_OPTIONS.map((svc) => (
+                  <label
+                    key={svc.id}
+                    className="flex items-start gap-2.5 p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 cursor-pointer"
+                  >
+                    <input
+                      type="checkbox"
+                      checked={wsServices[svc.id]}
+                      onChange={() => toggleWsService(svc.id)}
+                      className="mt-0.5 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                    />
+                    <span className="space-y-0.5">
+                      <span className="block text-xs font-medium text-slate-900 dark:text-slate-100">
+                        {svc.label}
+                      </span>
+                      <span className="block text-[11px] text-slate-500 dark:text-slate-400">
+                        {svc.description}
+                      </span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => setWsFormOpen(false)}
+                className="px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={wsBusy}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
+              >
+                <ExternalLink className="w-3.5 h-3.5" />
+                <span>{wsBusy ? 'Authorizing...' : 'Choose Google Account & Connect'}</span>
+              </button>
+            </div>
+          </form>
+        )}
+
+        <div className="divide-y divide-slate-200 dark:divide-slate-800">
+          {/* Primary Signed-In Google Account */}
+          <div className="px-5 py-4 flex flex-wrap items-center justify-between gap-4">
+            <div className="space-y-0.5">
               <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Google Drive Workspace
+                Primary Google Session ({primaryEmail || 'Owner'})
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 {driveConnected
-                  ? 'Connected via Google Sign-In (drive.file scope)'
-                  : 'Re-authenticate with Google to enable Drive read/write'}
+                  ? 'Active in memory · Drive, Gmail, Calendar, Docs, Sheets'
+                  : 'Primary session token cleared on reload — click Connect to re-authorize'}
               </p>
             </div>
             {driveConnected ? (
               <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1 whitespace-nowrap">
                 <CheckCircle2 className="w-3.5 h-3.5" />
-                <span>Connected</span>
+                <span>Session active</span>
               </span>
             ) : (
               <button
@@ -298,10 +628,83 @@ export function VaultView({
                 onClick={onReconnectDrive}
                 className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
               >
-                Connect Drive
+                Connect Primary Workspace
               </button>
             )}
           </div>
+
+          {/* Additional Saved Google Workspace Connections */}
+          {workspaceEntries.map((entry) => {
+            const liveConn = activeWorkspaceConnections.find((c) => c.id === entry.id);
+            const isActiveInMemory = Boolean(liveConn?.accessToken);
+            const testRes = testResults[entry.id];
+            return (
+              <div
+                key={entry.id}
+                className="px-5 py-4 flex flex-wrap items-center justify-between gap-4"
+              >
+                <div className="space-y-0.5">
+                  <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                    {entry.label}{' '}
+                    {entry.accountHandle && (
+                      <span className="font-mono text-xs font-normal text-slate-500 dark:text-slate-400">
+                        ({entry.accountHandle})
+                      </span>
+                    )}
+                  </p>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    {summarizeWorkspaceScopes(entry.scopes)} ·{' '}
+                    <span
+                      className={
+                        isActiveInMemory
+                          ? 'text-emerald-700 dark:text-emerald-400 font-medium'
+                          : 'text-amber-700 dark:text-amber-400 font-medium'
+                      }
+                    >
+                      {isActiveInMemory
+                        ? 'Active in memory (~1h Google session)'
+                        : 'Saved · Click Reconnect after browser reload'}
+                    </span>
+                  </p>
+                  {testRes && (
+                    <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                      {testRes.message} {testRes.latencyMs > 0 ? `(${testRes.latencyMs} ms)` : ''}
+                    </p>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void handleReconnectEntry(entry)}
+                    disabled={testingId === entry.id}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${testingId === entry.id ? 'animate-spin' : ''}`} />
+                    <span>{isActiveInMemory ? 'Refresh' : 'Reconnect'}</span>
+                  </button>
+                  {isActiveInMemory && (
+                    <button
+                      type="button"
+                      onClick={() => void handleTestVaultEntry(entry)}
+                      disabled={testingId === entry.id}
+                      className="px-2.5 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                    >
+                      Verify
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => onRequestDeleteVaultEntry(entry)}
+                    className="p-1.5 rounded-lg text-slate-400 hover:text-red-600 dark:hover:text-red-400"
+                    aria-label={`Remove ${entry.label}`}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
         </div>
       </div>
 
@@ -383,7 +786,7 @@ export function VaultView({
                 required
                 value={baseUrl}
                 onChange={(e) => setBaseUrl(e.target.value)}
-                placeholder="https://api.deepseek.com/v1"
+                placeholder="https://api.example.com/v1"
                 className="w-full h-9 px-3 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
               />
             </div>
@@ -418,20 +821,40 @@ export function VaultView({
             )}
           </div>
 
-          <div className="space-y-1">
-            <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-              API Key or Token (Encrypted server-side with AES-256-GCM)
+          {connectingSpec.provider === 'web_http' && (
+            <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={publicNoAuth}
+                onChange={(e) => setPublicNoAuth(e.target.checked)}
+                className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+              />
+              <span>Public HTTPS endpoint (no authentication token required)</span>
             </label>
-            <input
-              type="password"
-              required
-              autoComplete="off"
-              value={secretValue}
-              onChange={(e) => setSecretValue(e.target.value)}
-              placeholder="Paste key or bearer token..."
-              className="w-full h-9 px-3 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-            />
-          </div>
+          )}
+
+          {!publicNoAuth && (
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                {connectingSpec.provider === 'brave_search'
+                  ? 'Brave Search Subscription Token (sent as X-Subscription-Token, encrypted AES-256-GCM)'
+                  : 'API Key or Token (Encrypted server-side with AES-256-GCM)'}
+              </label>
+              <input
+                type="password"
+                required={!publicNoAuth}
+                autoComplete="off"
+                value={secretValue}
+                onChange={(e) => setSecretValue(e.target.value)}
+                placeholder={
+                  connectingSpec.provider === 'brave_search'
+                    ? 'Paste your Brave Search X-Subscription-Token...'
+                    : 'Paste key or bearer token...'
+                }
+                className="w-full h-9 px-3 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+              />
+            </div>
+          )}
 
           <div className="flex items-center justify-end gap-2.5 pt-2">
             <button
@@ -453,96 +876,116 @@ export function VaultView({
         </form>
       )}
 
-      {/* Connector Catalog */}
-      <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-        <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-          <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-            {tab === 'llm' ? 'Add an LLM Provider' : 'Add an External Tool Connector'}
-          </h3>
-          {callbackBaseUrl && tab === 'tool' && (
-            <span className="text-[11px] font-mono text-slate-400 truncate max-w-md">
-              OAuth Callback Base: {callbackBaseUrl}
-            </span>
-          )}
-        </div>
+      {tab === 'telegram' ? (
+        <TelegramBridgePanel
+          bridge={telegramBridge}
+          vaultEntry={
+            telegramBridge
+              ? vaultEntries.find((v) => v.id === telegramBridge.vaultEntryId) || null
+              : null
+          }
+          runtimeStatus={telegramRuntimeStatus}
+          autoResumeError={telegramAutoResumeError}
+          agents={agents}
+          onLinkNewBot={onLinkTelegramBot}
+          onUpdateBotToken={onUpdateTelegramBotToken}
+          onStartBridge={onStartTelegramBridge}
+          onStopBridge={onStopTelegramBridge}
+          onUpdateBridgeSettings={onUpdateTelegramBridge}
+          onRotatePairingCode={onRotateTelegramPairingCode}
+          onRequestUnlinkBridge={onRequestUnlinkTelegramBridge}
+        />
+      ) : (
+        <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+          <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+              {tab === 'llm' ? 'Add an LLM Provider' : 'Add an External Tool or HTTP Connector'}
+            </h3>
+            {callbackBaseUrl && tab === 'tool' && (
+              <span className="text-[11px] font-mono text-slate-400 truncate max-w-md">
+                OAuth Callback Base: {callbackBaseUrl}
+              </span>
+            )}
+          </div>
 
-        <div className="divide-y divide-slate-200 dark:divide-slate-800">
-          {(tab === 'llm' ? LLM_PROVIDER_CATALOG : TOOL_CONNECTOR_CATALOG).map((item) => {
-            const oauthMeta = oauthProviders[item.provider];
-            const canOneClickOAuth = item.supportsOAuthLogin && (item.provider === 'openrouter' || oauthMeta?.oauthReady);
-            return (
-              <div
-                key={item.provider}
-                className="px-5 py-4 flex flex-wrap items-center justify-between gap-4"
-              >
-                <div className="space-y-0.5 max-w-xl">
-                  <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                    {item.name}
-                  </p>
-                  <p className="text-xs text-slate-500 dark:text-slate-400">{item.helperText}</p>
-                </div>
+          <div className="divide-y divide-slate-200 dark:divide-slate-800">
+            {(tab === 'llm' ? LLM_PROVIDER_CATALOG : TOOL_CONNECTOR_CATALOG).map((item) => {
+              const oauthMeta = oauthProviders[item.provider];
+              const canOneClickOAuth = item.supportsOAuthLogin && (item.provider === 'openrouter' || oauthMeta?.oauthReady);
+              return (
+                <div
+                  key={item.provider}
+                  className="px-5 py-4 flex flex-wrap items-center justify-between gap-4"
+                >
+                  <div className="space-y-0.5 max-w-xl">
+                    <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
+                      {item.name}
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">{item.helperText}</p>
+                  </div>
 
-                <div className="flex items-center gap-2 shrink-0">
-                  {item.supportsOAuthLogin && (
+                  <div className="flex items-center gap-2 shrink-0">
+                    {item.supportsOAuthLogin && (
+                      <button
+                        type="button"
+                        onClick={() => void handleOAuthPopupLogin(item.provider)}
+                        className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
+                          canOneClickOAuth
+                            ? 'bg-blue-600 text-white hover:bg-blue-700'
+                            : 'border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        <span>Sign in with Account</span>
+                      </button>
+                    )}
+
                     <button
                       type="button"
-                      onClick={() => void handleOAuthPopupLogin(item.provider)}
-                      className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
-                        canOneClickOAuth
-                          ? 'bg-blue-600 text-white hover:bg-blue-700'
-                          : 'border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
-                      }`}
+                      onClick={() =>
+                        openManualConnect({
+                          provider: item.provider,
+                          name: item.name,
+                          category: item.category,
+                          baseUrl: item.baseUrl,
+                          defaultModel: 'defaultModel' in item ? item.defaultModel : '',
+                          helperText: item.helperText,
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
                     >
-                      <ExternalLink className="w-3.5 h-3.5" />
-                      <span>Sign in with Account</span>
+                      <Plus className="w-3.5 h-3.5" />
+                      <span>{item.provider === 'web_http' ? 'Add HTTP Preset' : 'API Key / Token'}</span>
                     </button>
-                  )}
-
-                  <button
-                    type="button"
-                    onClick={() =>
-                      openManualConnect({
-                        provider: item.provider,
-                        name: item.name,
-                        category: item.category,
-                        baseUrl: item.baseUrl,
-                        defaultModel: 'defaultModel' in item ? item.defaultModel : '',
-                        helperText: item.helperText,
-                      })
-                    }
-                    className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
-                  >
-                    <Plus className="w-3.5 h-3.5" />
-                    <span>API Key / Token</span>
-                  </button>
+                  </div>
                 </div>
-              </div>
-            );
-          })}
+              );
+            })}
+          </div>
         </div>
-      </div>
+      )}
 
-      {/* Stored Encrypted Vault Entries */}
+      {/* Stored Encrypted Vault Entries (LLMs & External API Tools) */}
       <div className="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
         <div className="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
           <div className="flex items-center gap-2">
             <KeyRound className="w-4 h-4 text-slate-500" />
             <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Saved Vault Connections
+              Saved Vault Credentials &amp; HTTP Presets
             </h3>
           </div>
           <span className="text-xs font-mono tabular-nums text-slate-500">
-            {vaultEntries.length} encrypted
+            {otherVaultEntries.length} stored
           </span>
         </div>
 
-        {vaultEntries.length === 0 ? (
+        {otherVaultEntries.length === 0 ? (
           <div className="p-8 text-center space-y-1.5">
             <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
-              No custom providers or external tools stored yet
+              No custom providers or external API credentials stored yet
             </p>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Built-in Gemini works immediately. Sign in with OpenRouter or save a DeepSeek, OpenAI, Claude, or GitHub token above.
+              Built-in Gemini and Web/HTTP browsing work immediately. Save OpenRouter, DeepSeek, Brave Search, GitHub, or HTTP API presets above.
             </p>
           </div>
         ) : (
@@ -558,10 +1001,11 @@ export function VaultView({
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800 text-xs">
-                {vaultEntries.map((entry) => {
+                {otherVaultEntries.map((entry) => {
                   const testRes = testResults[entry.id];
+                  const isRotatingThis = rotatingEntryId === entry.id;
                   return (
-                    <tr key={entry.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                    <tr key={entry.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 align-top">
                       <td className="py-3 px-5">
                         <p className="font-medium text-slate-900 dark:text-slate-100">
                           {entry.label}
@@ -569,6 +1013,64 @@ export function VaultView({
                         <p className="text-[11px] font-mono text-slate-500">
                           {entry.category} · {entry.defaultModel || entry.baseUrl}
                         </p>
+                        {isRotatingThis && (
+                          <form
+                            onSubmit={async (e) => {
+                              e.preventDefault();
+                              if (!rotatingSecretInput.trim() || rotatingBusy) return;
+                              setRotatingBusy(true);
+                              setError(null);
+                              try {
+                                await onRotateVaultEntrySecret(entry, rotatingSecretInput.trim());
+                                setRotatingEntryId(null);
+                                setRotatingSecretInput('');
+                                setTestResults((prev) => ({
+                                  ...prev,
+                                  [entry.id]: {
+                                    ok: true,
+                                    message: 'Saved with persistent encryption',
+                                    latencyMs: 0,
+                                  },
+                                }));
+                              } catch (err) {
+                                setError(
+                                  err instanceof Error ? err.message : 'Unable to update credential.'
+                                );
+                              } finally {
+                                setRotatingBusy(false);
+                              }
+                            }}
+                            className="mt-2.5 flex flex-wrap items-center gap-2"
+                          >
+                            <input
+                              type="password"
+                              required
+                              autoComplete="off"
+                              value={rotatingSecretInput}
+                              onChange={(e) => setRotatingSecretInput(e.target.value)}
+                              placeholder="Paste API key or token to save persistently..."
+                              className="w-64 h-8 px-2.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                            />
+                            <button
+                              type="submit"
+                              disabled={rotatingBusy || !rotatingSecretInput.trim()}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
+                            >
+                              <Lock className="w-3 h-3" />
+                              <span>{rotatingBusy ? 'Saving...' : 'Save Key'}</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setRotatingEntryId(null);
+                                setRotatingSecretInput('');
+                              }}
+                              className="px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700"
+                            >
+                              Cancel
+                            </button>
+                          </form>
+                        )}
                       </td>
                       <td className="py-3 px-4 text-slate-600 dark:text-slate-300">
                         {entry.authMethod === 'oauth_login'
@@ -595,6 +1097,17 @@ export function VaultView({
                         )}
                       </td>
                       <td className="py-3 px-5 text-right whitespace-nowrap space-x-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRotatingEntryId((prev) => (prev === entry.id ? null : entry.id));
+                            setRotatingSecretInput('');
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
+                        >
+                          <KeyRound className="w-3 h-3" />
+                          <span>Update Key</span>
+                        </button>
                         <button
                           type="button"
                           onClick={() => void handleTestVaultEntry(entry)}

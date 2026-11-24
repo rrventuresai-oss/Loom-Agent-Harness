@@ -3,10 +3,14 @@ import express, { type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { createServer as createViteServer } from 'vite';
+import { AgentVirtualComputer, type VirtualComputerFile } from './server/agentComputer.ts';
 import {
+  type AgentDocumentContext,
   type AgentMemoryContext,
+  type AgentPersonaContext,
   type AgentSkillContext,
   type AgentVaultConnectorContext,
+  type GoogleWorkspaceConnectionContext,
   executeSkillImplementation,
   runAgentLoop,
 } from './server/agentEngine.ts';
@@ -21,8 +25,32 @@ import {
 import { registerOAuthRoutes } from './server/oauthRoutes.ts';
 import { validateOutboundUrl } from './server/ssrf.ts';
 import {
+  type SchedulerContextSnapshot,
+  type SyncedScheduledTask,
+  type SyncedWorkflowEntry,
+  ackSchedulerEvents,
+  getSchedulerStatus,
+  startTaskSchedulerTicker,
+  syncUserScheduler,
+  triggerScheduledTaskNow,
+  validateCronExpression,
+} from './server/taskScheduler.ts';
+import {
+  type TelegramContextSnapshot,
+  ackTelegramSyncEvents,
+  getTelegramBridgeStatus,
+  rotateTelegramPairingCode,
+  startTelegramBridge,
+  stopTelegramBridge,
+  syncTelegramBridgeContext,
+  validateTelegramTokenFormat,
+  verifyAndProcessWebhook,
+  verifyTelegramBotToken,
+} from './server/telegramBridge.ts';
+import {
   decryptVaultSecret,
   encryptVaultSecret,
+  getVaultKeySource,
   isPersistentVaultKeyConfigured,
 } from './server/vaultCrypto.ts';
 
@@ -33,7 +61,7 @@ async function startServer() {
   const app = express();
   const PORT = 3000;
 
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '12mb' }));
 
   // Health & runtime capability status (no secrets)
   app.get('/api/health', (_req: Request, res: Response) => {
@@ -41,6 +69,7 @@ async function startServer() {
       status: 'ok',
       builtInGeminiReady: Boolean(process.env.GEMINI_API_KEY),
       persistentVaultKeyConfigured: isPersistentVaultKeyConfigured(),
+      vaultKeySource: getVaultKeySource(),
       providers: PROVIDER_DEFAULTS,
     });
   });
@@ -116,6 +145,17 @@ async function startServer() {
         return;
       }
 
+      if (provider === 'telegram') {
+        const start = Date.now();
+        const me = await verifyTelegramBotToken(secret);
+        res.json({
+          ok: true,
+          latencyMs: Date.now() - start,
+          message: `Verified Telegram Bot @${me.username} (${me.firstName})`,
+        });
+        return;
+      }
+
       // External Tool connector connectivity check
       const start = Date.now();
       let testUrl = baseUrl;
@@ -124,7 +164,12 @@ async function startServer() {
         'User-Agent': 'Loom-Agent-Harness/1.0',
       };
 
-      if (provider === 'github') {
+      if (provider === 'brave_search') {
+        const normalizedBase = (baseUrl || 'https://api.search.brave.com').replace(/\/+$/, '');
+        testUrl = `${normalizedBase}/res/v1/llm/context?q=brave+search`;
+        headers['Accept-Encoding'] = 'gzip';
+        headers['X-Subscription-Token'] = secret;
+      } else if (provider === 'github') {
         testUrl = 'https://api.github.com/user';
         headers.Authorization = `Bearer ${secret}`;
       } else if (provider === 'notion') {
@@ -138,8 +183,8 @@ async function startServer() {
         testUrl = 'https://api.linear.app/graphql';
         headers.Authorization = secret;
         headers['Content-Type'] = 'application/json';
-      } else {
-        headers.Authorization = `Bearer ${secret}`;
+      } else if (secret !== '__NO_AUTH_PUBLIC__') {
+        headers.Authorization = secret.startsWith('Bearer ') ? secret : `Bearer ${secret}`;
       }
 
       await validateOutboundUrl(testUrl);
@@ -208,7 +253,7 @@ async function startServer() {
     try {
       const uid = req.user!.uid;
       const body = req.body as {
-        prompt: string;
+        prompt?: string;
         conversationHistory?: Array<{ role: 'user' | 'assistant'; content: string }>;
         provider: string;
         model: string;
@@ -216,39 +261,152 @@ async function startServer() {
         memories?: AgentMemoryContext[];
         skills?: AgentSkillContext[];
         connectors?: AgentVaultConnectorContext[];
+        documents?: AgentDocumentContext[];
+        agentProfile?: AgentPersonaContext;
+        computerFiles?: VirtualComputerFile[];
         enableMemory?: boolean;
         enableSelfImprove?: boolean;
+        enableWebConnector?: boolean;
         driveFolderId?: string;
+        googleWorkspaceConnections?: GoogleWorkspaceConnectionContext[];
       };
 
-      if (!body.prompt || typeof body.prompt !== 'string' || !body.prompt.trim()) {
-        res.status(400).json({ error: 'Prompt is required.' });
+      const rawPrompt = typeof body.prompt === 'string' ? body.prompt.trim() : '';
+      const rawDocs = Array.isArray(body.documents) ? body.documents.slice(0, 5) : [];
+      const documents: AgentDocumentContext[] = rawDocs
+        .filter((d) => d && typeof d.name === 'string' && d.name.trim())
+        .map((d) => ({
+          name: String(d.name).slice(0, 140),
+          mimeType: String(d.mimeType || 'text/plain').slice(0, 120),
+          size: typeof d.size === 'number' ? d.size : undefined,
+          source: d.source === 'drive' ? 'drive' : 'upload',
+          driveFileId: typeof d.driveFileId === 'string' ? d.driveFileId.slice(0, 128) : undefined,
+          textContent: typeof d.textContent === 'string' ? d.textContent.slice(0, 80000) : undefined,
+          base64Data: typeof d.base64Data === 'string' ? d.base64Data.slice(0, 6_000_000) : undefined,
+        }));
+
+      if (!rawPrompt && documents.length === 0) {
+        res.status(400).json({ error: 'Prompt or attached document is required.' });
         return;
       }
+
+      const effectivePrompt =
+        rawPrompt || 'Review the attached document(s), summarize key points, and suggest or prepare any relevant updates.';
 
       const llmConfig = resolveLlmConfig(uid, body.provider, body.model, body.vaultLlm);
       const googleDriveToken = req.headers['x-google-drive-token']
         ? String(req.headers['x-google-drive-token']).trim()
         : undefined;
 
+      const googleWorkspaceConnections: GoogleWorkspaceConnectionContext[] = Array.isArray(
+        body.googleWorkspaceConnections
+      )
+        ? body.googleWorkspaceConnections
+            .filter((c) => c && typeof c.accessToken === 'string' && c.accessToken.trim())
+            .slice(0, 10)
+            .map((c) => ({
+              id: String(c.id || 'ws').slice(0, 64),
+              label: String(c.label || 'Google Workspace').slice(0, 100),
+              email: String(c.email || 'workspace-account').slice(0, 120),
+              scopes: Array.isArray(c.scopes)
+                ? c.scopes.map((s) => String(s).slice(0, 120)).slice(0, 15)
+                : [],
+              accessToken: String(c.accessToken).trim(),
+              isPrimary: Boolean(c.isPrimary),
+              driveFolderId: typeof c.driveFolderId === 'string' ? c.driveFolderId.slice(0, 128) : undefined,
+            }))
+        : [];
+
+      const agentProfile: AgentPersonaContext | undefined =
+        body.agentProfile && typeof body.agentProfile.name === 'string'
+          ? {
+              id: String(body.agentProfile.id || '').slice(0, 128),
+              name: String(body.agentProfile.name).slice(0, 100),
+              handle: String(body.agentProfile.handle || 'agent').slice(0, 48),
+              role: String(body.agentProfile.role || 'AI Agent').slice(0, 120),
+              systemPrompt: String(body.agentProfile.systemPrompt || '').slice(0, 8000),
+              botStyle: typeof body.agentProfile.botStyle === 'string' ? body.agentProfile.botStyle.slice(0, 32) : undefined,
+              computerEnabled: Boolean(body.agentProfile.computerEnabled),
+            }
+          : undefined;
+
+      const computerFiles: VirtualComputerFile[] = Array.isArray(body.computerFiles)
+        ? body.computerFiles
+            .filter((f) => f && typeof f.path === 'string')
+            .slice(0, 80)
+            .map((f) => ({
+              path: String(f.path).slice(0, 240),
+              content: String(f.content || '').slice(0, 100000),
+              mimeType: String(f.mimeType || 'text/plain').slice(0, 80),
+              executable: Boolean(f.executable),
+            }))
+        : [];
+
       const result = await runAgentLoop({
         ownerUid: uid,
-        prompt: body.prompt.trim().slice(0, 10000),
+        prompt: effectivePrompt.slice(0, 10000),
         conversationHistory: Array.isArray(body.conversationHistory) ? body.conversationHistory : [],
         llmConfig,
         memories: Array.isArray(body.memories) ? body.memories : [],
         skills: Array.isArray(body.skills) ? body.skills : [],
         connectors: Array.isArray(body.connectors) ? body.connectors : [],
+        documents,
+        agentProfile,
+        computerFiles,
         enableMemory: body.enableMemory !== false,
         enableSelfImprove: body.enableSelfImprove !== false,
+        enableWebConnector: body.enableWebConnector !== false,
         googleDriveToken,
         driveFolderId: body.driveFolderId,
+        googleWorkspaceConnections,
       });
 
       res.json(result);
     } catch (err) {
       res.status(500).json({
         error: err instanceof Error ? err.message : 'Agent execution failed.',
+      });
+    }
+  });
+
+  // Direct Isolated Agent Computer Terminal Runner
+  app.post('/api/agent/computer/exec', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const { handle, files, command } = req.body as {
+        handle?: string;
+        files?: VirtualComputerFile[];
+        command?: string;
+      };
+      if (!command || typeof command !== 'string' || !command.trim()) {
+        res.status(400).json({ error: 'Terminal command is required.' });
+        return;
+      }
+
+      const initialFiles: VirtualComputerFile[] = Array.isArray(files)
+        ? files
+            .filter((f) => f && typeof f.path === 'string')
+            .slice(0, 80)
+            .map((f) => ({
+              path: String(f.path).slice(0, 240),
+              content: String(f.content || '').slice(0, 100000),
+              mimeType: String(f.mimeType || 'text/plain').slice(0, 80),
+              executable: Boolean(f.executable),
+            }))
+        : [];
+
+      const computer = new AgentVirtualComputer({
+        handle: String(handle || 'agent').slice(0, 48),
+        initialFiles,
+      });
+
+      const execRes = await computer.runTerminalCommand(command.slice(0, 2000));
+      res.json({
+        ...execRes,
+        mutations: computer.getMutations(),
+      });
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Computer command execution failed.',
       });
     }
   });
@@ -412,6 +570,413 @@ Return ONLY valid JSON without markdown fences.`;
     }
   });
 
+  // Sanitize client-provided workspace snapshot for server-side Telegram agent runs
+  function sanitizeTelegramContextSnapshot(raw: unknown): TelegramContextSnapshot {
+    const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+    const vaultLlms = Array.isArray(obj.vaultLlms)
+      ? obj.vaultLlms
+          .filter((v) => v && typeof v === 'object')
+          .slice(0, 20)
+          .map((v) => {
+            const item = v as Record<string, unknown>;
+            return {
+              id: String(item.id || '').slice(0, 128),
+              provider: String(item.provider || 'custom').slice(0, 48),
+              defaultModel: String(item.defaultModel || '').slice(0, 100),
+              baseUrl: String(item.baseUrl || '').slice(0, 300),
+              ciphertext: String(item.ciphertext || '').slice(0, 8000),
+              iv: String(item.iv || '').slice(0, 64),
+              authTag: String(item.authTag || '').slice(0, 64),
+            };
+          })
+          .filter((v) => v.id && v.ciphertext && v.iv && v.authTag)
+      : [];
+
+    const agents = Array.isArray(obj.agents)
+      ? obj.agents
+          .filter((a) => a && typeof a === 'object')
+          .slice(0, 25)
+          .map((a) => {
+            const item = a as Record<string, unknown>;
+            const filesRaw = Array.isArray(item.computerFiles) ? item.computerFiles : [];
+            return {
+              id: String(item.id || '').slice(0, 128),
+              name: String(item.name || 'AI Agent').slice(0, 100),
+              handle: String(item.handle || 'agent').slice(0, 48),
+              role: String(item.role || 'AI Agent').slice(0, 120),
+              systemPrompt: String(item.systemPrompt || '').slice(0, 8000),
+              botStyle: typeof item.botStyle === 'string' ? item.botStyle.slice(0, 32) : undefined,
+              computerEnabled: Boolean(item.computerEnabled),
+              provider: String(item.provider || 'gemini').slice(0, 48),
+              model: String(item.model || 'gemini-4-hydrogen').slice(0, 100),
+              vaultEntryId: typeof item.vaultEntryId === 'string' ? item.vaultEntryId.slice(0, 128) : undefined,
+              webEnabled: item.webEnabled !== false,
+              memoryEnabled: item.memoryEnabled !== false,
+              selfImproveEnabled: item.selfImproveEnabled !== false,
+              workspaceEnabled: item.workspaceEnabled !== false,
+              computerFiles: filesRaw
+                .filter((f) => f && typeof f === 'object')
+                .slice(0, 80)
+                .map((f) => {
+                  const file = f as Record<string, unknown>;
+                  return {
+                    path: String(file.path || '').slice(0, 240),
+                    content: String(file.content || '').slice(0, 100000),
+                    mimeType: String(file.mimeType || 'text/plain').slice(0, 80),
+                    executable: Boolean(file.executable),
+                  };
+                }),
+            };
+          })
+          .filter((a) => a.id)
+      : [];
+
+    const googleWorkspaceConnections = Array.isArray(obj.googleWorkspaceConnections)
+      ? obj.googleWorkspaceConnections
+          .filter((c) => c && typeof c === 'object' && typeof (c as Record<string, unknown>).accessToken === 'string')
+          .slice(0, 10)
+          .map((c) => {
+            const conn = c as Record<string, unknown>;
+            return {
+              id: String(conn.id || 'ws').slice(0, 64),
+              label: String(conn.label || 'Google Workspace').slice(0, 100),
+              email: String(conn.email || 'workspace-account').slice(0, 120),
+              scopes: Array.isArray(conn.scopes)
+                ? conn.scopes.map((s) => String(s).slice(0, 120)).slice(0, 15)
+                : [],
+              accessToken: String(conn.accessToken || '').trim(),
+              isPrimary: Boolean(conn.isPrimary),
+              driveFolderId: typeof conn.driveFolderId === 'string' ? conn.driveFolderId.slice(0, 128) : undefined,
+            };
+          })
+      : [];
+
+    return {
+      defaultProvider: String(obj.defaultProvider || 'gemini').slice(0, 48),
+      defaultModel: String(obj.defaultModel || 'gemini-4-hydrogen').slice(0, 100),
+      defaultVaultLlmId: typeof obj.defaultVaultLlmId === 'string' ? obj.defaultVaultLlmId.slice(0, 128) : undefined,
+      vaultLlms,
+      defaultAgentId: typeof obj.defaultAgentId === 'string' ? obj.defaultAgentId.slice(0, 128) : undefined,
+      agents,
+      memories: Array.isArray(obj.memories) ? (obj.memories as TelegramContextSnapshot['memories']).slice(0, 40) : [],
+      skills: Array.isArray(obj.skills) ? (obj.skills as TelegramContextSnapshot['skills']).slice(0, 40) : [],
+      connectors: Array.isArray(obj.connectors) ? (obj.connectors as TelegramContextSnapshot['connectors']).slice(0, 20) : [],
+      googleWorkspaceConnections,
+      driveFolderId: typeof obj.driveFolderId === 'string' ? obj.driveFolderId.slice(0, 128) : undefined,
+    };
+  }
+
+  // Telegram Bot Token Validation (getMe — returns bot username & display name without storing/leaking token)
+  app.post('/api/telegram/bridge/test', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const { botToken } = req.body as { botToken?: string };
+      if (!botToken || typeof botToken !== 'string') {
+        res.status(400).json({ error: 'Telegram Bot Token from @BotFather is required.' });
+        return;
+      }
+      const cleanToken = validateTelegramTokenFormat(botToken);
+      const me = await verifyTelegramBotToken(cleanToken);
+      res.json({ ok: true, bot: me });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Telegram verification failed.' });
+    }
+  });
+
+  // Start / Activate Telegram Remote Bridge (Polling or Webhook mode)
+  app.post('/api/telegram/bridge/start', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const uid = req.user!.uid;
+      const body = req.body as {
+        bridgeId?: string;
+        botToken?: string;
+        vaultCredential?: { ciphertext: string; iv: string; authTag: string };
+        mode?: 'polling' | 'webhook';
+        webhookOrigin?: string;
+        allowedChatIds?: string[];
+        context?: unknown;
+      };
+
+      const bridgeId = String(body.bridgeId || '').trim();
+      if (!bridgeId || !/^[a-zA-Z0-9_-]{1,128}$/.test(bridgeId)) {
+        res.status(400).json({ error: 'Valid bridgeId is required.' });
+        return;
+      }
+
+      const mode: 'polling' | 'webhook' = body.mode === 'webhook' ? 'webhook' : 'polling';
+      let webhookUrl: string | undefined;
+      if (mode === 'webhook') {
+        const candidateOrigin = (
+          body.webhookOrigin ||
+          `${req.protocol === 'https' || req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http'}://${req.get('host')}`
+        ).replace(/\/+$/, '');
+        if (!candidateOrigin.startsWith('https://')) {
+          res.status(400).json({
+            error: 'Webhook mode requires an https:// app origin. Use Long Polling for localhost or non-HTTPS origins.',
+          });
+          return;
+        }
+        await validateOutboundUrl(candidateOrigin);
+        webhookUrl = `${candidateOrigin}/api/telegram/webhook/${bridgeId}`;
+      }
+
+      const allowedChatIds = Array.isArray(body.allowedChatIds)
+        ? body.allowedChatIds.map((id) => String(id).trim()).filter(Boolean).slice(0, 20)
+        : [];
+
+      const started = await startTelegramBridge({
+        ownerUid: uid,
+        bridgeId,
+        botToken: typeof body.botToken === 'string' && body.botToken.trim() ? body.botToken.trim() : undefined,
+        vaultCredential: body.vaultCredential,
+        mode,
+        webhookUrl,
+        allowedChatIds,
+        context: sanitizeTelegramContextSnapshot(body.context),
+      });
+
+      res.json(started);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Unable to start Telegram bridge.' });
+    }
+  });
+
+  // Sync updated LLM, Agents, Computer files, Memories, Skills & Allowlist to running Telegram Bridge
+  app.post('/api/telegram/bridge/sync', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const uid = req.user!.uid;
+      const body = req.body as {
+        bridgeId?: string;
+        allowedChatIds?: string[];
+        context?: unknown;
+      };
+      const allowedChatIds = Array.isArray(body.allowedChatIds)
+        ? body.allowedChatIds.map((id) => String(id).trim()).filter(Boolean).slice(0, 20)
+        : undefined;
+      const result = syncTelegramBridgeContext({
+        ownerUid: uid,
+        bridgeId: typeof body.bridgeId === 'string' ? body.bridgeId : undefined,
+        allowedChatIds,
+        context: sanitizeTelegramContextSnapshot(body.context),
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to sync bridge context.' });
+    }
+  });
+
+  app.post('/api/telegram/bridge/stop', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      await stopTelegramBridge(req.user!.uid);
+      res.json({ running: false });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to stop Telegram bridge.' });
+    }
+  });
+
+  app.post('/api/telegram/bridge/rotate-pairing', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const pairingCode = rotateTelegramPairingCode(req.user!.uid);
+    if (!pairingCode) {
+      res.status(400).json({ error: 'Start the Telegram bridge first to generate a pairing code.' });
+      return;
+    }
+    res.json({ pairingCode });
+  });
+
+  app.get('/api/telegram/bridge/status', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    res.json(getTelegramBridgeStatus(req.user!.uid));
+  });
+
+  app.post('/api/telegram/bridge/ack', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const { eventIds } = req.body as { eventIds?: string[] };
+    if (Array.isArray(eventIds)) {
+      ackTelegramSyncEvents(
+        req.user!.uid,
+        eventIds.map((id) => String(id)).slice(0, 100)
+      );
+    }
+    res.json({ ok: true });
+  });
+
+  // Telegram Inbound Webhook (Authenticated strictly via X-Telegram-Bot-Api-Secret-Token timingSafeEqual)
+  app.post('/api/telegram/webhook/:bridgeId', (req: Request, res: Response) => {
+    const bridgeId = String(req.params.bridgeId || '');
+    if (!/^[a-zA-Z0-9_-]{1,128}$/.test(bridgeId)) {
+      res.status(400).json({ error: 'Invalid bridge ID.' });
+      return;
+    }
+    const secretHeader = req.headers['x-telegram-bot-api-secret-token'];
+    const result = verifyAndProcessWebhook({
+      bridgeId,
+      secretHeader: typeof secretHeader === 'string' ? secretHeader : undefined,
+      update: req.body as { update_id: number; message?: never },
+    });
+    if (!result.ok) {
+      res.status(result.status).json({ error: result.error });
+      return;
+    }
+    res.status(200).json({ ok: true });
+  });
+
+  function sanitizeSchedulerContextSnapshot(raw: unknown): SchedulerContextSnapshot {
+    const base = sanitizeTelegramContextSnapshot(raw);
+    const obj = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>;
+    const workflows: SyncedWorkflowEntry[] = Array.isArray(obj.workflows)
+      ? obj.workflows
+          .filter((w) => w && typeof w === 'object')
+          .slice(0, 40)
+          .map((w) => {
+            const wf = w as Record<string, unknown>;
+            const stepsRaw = Array.isArray(wf.steps) ? wf.steps : [];
+            return {
+              id: String(wf.id || '').slice(0, 128),
+              name: String(wf.name || 'Workflow').slice(0, 120),
+              description: String(wf.description || '').slice(0, 600),
+              runCount: typeof wf.runCount === 'number' ? wf.runCount : 0,
+              steps: stepsRaw
+                .filter((s) => s && typeof s === 'object')
+                .slice(0, 12)
+                .map((s) => {
+                  const step = s as Record<string, unknown>;
+                  return {
+                    id: String(step.id || '').slice(0, 64),
+                    title: String(step.title || 'Step').slice(0, 120),
+                    type: (step.type === 'skill' ? 'skill' : 'llm') as 'llm' | 'skill',
+                    provider: String(step.provider || 'gemini').slice(0, 48),
+                    model: String(step.model || 'gemini-4-hydrogen').slice(0, 100),
+                    vaultEntryId:
+                      typeof step.vaultEntryId === 'string'
+                        ? step.vaultEntryId.slice(0, 128)
+                        : undefined,
+                    skillId: typeof step.skillId === 'string' ? step.skillId.slice(0, 128) : undefined,
+                    promptTemplate: String(step.promptTemplate || '{{prev_output}}').slice(0, 8000),
+                  };
+                }),
+            };
+          })
+          .filter((w) => w.id)
+      : [];
+
+    return {
+      ...base,
+      workflows,
+    };
+  }
+
+  function sanitizeSyncedScheduledTasks(raw: unknown): SyncedScheduledTask[] {
+    if (!Array.isArray(raw)) return [];
+    return raw
+      .filter((t) => t && typeof t === 'object')
+      .slice(0, 50)
+      .map((t) => {
+        const item = t as Record<string, unknown>;
+        const scheduleType: SyncedScheduledTask['scheduleType'] =
+          item.scheduleType === 'interval' || item.scheduleType === 'once'
+            ? item.scheduleType
+            : 'cron';
+        const targetType: SyncedScheduledTask['targetType'] =
+          item.targetType === 'workflow' ? 'workflow' : 'agent_prompt';
+        const lastStatus: SyncedScheduledTask['lastStatus'] =
+          item.lastStatus === 'running' ||
+          item.lastStatus === 'completed' ||
+          item.lastStatus === 'failed'
+            ? item.lastStatus
+            : 'idle';
+
+        return {
+          id: String(item.id || '').slice(0, 128),
+          name: String(item.name || 'Scheduled Task').slice(0, 120),
+          description: String(item.description || '').slice(0, 500),
+          scheduleType,
+          cronExpression: String(item.cronExpression || '').slice(0, 64),
+          intervalMinutes:
+            typeof item.intervalMinutes === 'number'
+              ? Math.min(43200, Math.max(1, Math.round(item.intervalMinutes)))
+              : undefined,
+          timezone: String(item.timezone || 'UTC').slice(0, 64),
+          targetType,
+          agentId: typeof item.agentId === 'string' && item.agentId ? item.agentId.slice(0, 128) : undefined,
+          workflowId:
+            typeof item.workflowId === 'string' && item.workflowId
+              ? item.workflowId.slice(0, 128)
+              : undefined,
+          prompt: String(item.prompt || '').slice(0, 8000),
+          notifyTelegram: Boolean(item.notifyTelegram),
+          enabled: Boolean(item.enabled),
+          runCount: typeof item.runCount === 'number' ? Math.max(0, Math.round(item.runCount)) : 0,
+          lastStatus,
+          lastRunAt: typeof item.lastRunAt === 'string' ? item.lastRunAt.slice(0, 64) : undefined,
+          nextRunAt: typeof item.nextRunAt === 'string' ? item.nextRunAt.slice(0, 64) : undefined,
+        };
+      })
+      .filter((t) => t.id && t.prompt);
+  }
+
+  // Validate a 5-field cron expression + timezone and return human summary + next 3 runs
+  app.post('/api/scheduler/validate-cron', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const { cronExpression, timezone, count } = req.body as {
+      cronExpression?: string;
+      timezone?: string;
+      count?: number;
+    };
+    const result = validateCronExpression(
+      typeof cronExpression === 'string' ? cronExpression : '',
+      typeof timezone === 'string' && timezone.trim() ? timezone.trim() : 'UTC',
+      typeof count === 'number' ? Math.min(5, Math.max(1, Math.round(count))) : 3
+    );
+    res.json(result);
+  });
+
+  // Sync user's Firestore scheduledTasks and workspace context to the in-memory cron ticker
+  app.post('/api/scheduler/sync', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const { tasks, context } = req.body as { tasks?: unknown; context?: unknown };
+      const summary = syncUserScheduler({
+        ownerUid: req.user!.uid,
+        tasks: sanitizeSyncedScheduledTasks(tasks),
+        context: sanitizeSchedulerContextSnapshot(context),
+      });
+      res.json(summary);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to sync scheduler.' });
+    }
+  });
+
+  // Trigger a scheduled task immediately ("Run Now")
+  app.post('/api/scheduler/run-now', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const { task, context } = req.body as { task?: unknown; context?: unknown };
+      const cleanTasks = sanitizeSyncedScheduledTasks([task]);
+      if (cleanTasks.length === 0) {
+        res.status(400).json({ error: 'Valid scheduled task definition is required.' });
+        return;
+      }
+      const logEntry = await triggerScheduledTaskNow({
+        ownerUid: req.user!.uid,
+        task: cleanTasks[0],
+        context: context ? sanitizeSchedulerContextSnapshot(context) : undefined,
+      });
+      res.json(logEntry);
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Manual task run failed.' });
+    }
+  });
+
+  // Inspect active scheduled tasks, recent execution logs, and pending Firestore persistence events
+  app.get('/api/scheduler/status', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    res.json(getSchedulerStatus(req.user!.uid));
+  });
+
+  app.post('/api/scheduler/ack', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    const { eventIds } = req.body as { eventIds?: string[] };
+    if (Array.isArray(eventIds)) {
+      ackSchedulerEvents(
+        req.user!.uid,
+        eventIds.map((id) => String(id)).slice(0, 100)
+      );
+    }
+    res.json({ ok: true });
+  });
+
   // Vite dev middleware or static production build
   if (process.env.NODE_ENV !== 'production') {
     const vite = await createViteServer({
@@ -426,6 +991,8 @@ Return ONLY valid JSON without markdown fences.`;
       res.sendFile(path.join(distDir, 'index.html'));
     });
   }
+
+  startTaskSchedulerTicker();
 
   app.listen(PORT, '0.0.0.0', () => {
     console.log(`Loom Agent Harness server running on http://0.0.0.0:${PORT}`);
