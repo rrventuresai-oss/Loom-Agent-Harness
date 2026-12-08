@@ -86,7 +86,7 @@ service cloud.firestore {
           'ownerId', 'title', 'content', 'category', 'importance', 'source', 'tags', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'title', 'content', 'category', 'importance', 'source', 'tags', 'driveFileId', 'createdAt', 'updatedAt'
+          'ownerId', 'title', 'content', 'category', 'importance', 'source', 'tags', 'projectId', 'driveFileId', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
@@ -98,6 +98,7 @@ service cloud.firestore {
         && data.source is string && data.source.size() <= 24
         && data.source in ['agent', 'user', 'workflow']
         && isValidStringList(data.tags, 10, 40)
+        && (!('projectId' in data) || (data.projectId is string && data.projectId.size() <= 128))
         && (!('driveFileId' in data) || (data.driveFileId is string && data.driveFileId.size() <= 128))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -166,7 +167,7 @@ service cloud.firestore {
         && data.label is string && data.label.size() >= 1 && data.label.size() <= 100
         && data.provider is string && data.provider.size() >= 1 && data.provider.size() <= 48
         && data.category is string && data.category.size() <= 24 && data.category in ['llm', 'tool', 'storage']
-        && data.authMethod is string && data.authMethod.size() <= 24 && data.authMethod in ['api_key', 'oauth_login', 'session_token', 'webhook']
+        && data.authMethod is string && data.authMethod.size() <= 24 && data.authMethod in ['api_key', 'oauth_login', 'session_token', 'webhook', 'email_password']
         && data.baseUrl is string && data.baseUrl.size() <= 300
         && data.defaultModel is string && data.defaultModel.size() <= 100
         && data.maskedPreview is string && data.maskedPreview.size() <= 64
@@ -239,12 +240,14 @@ service cloud.firestore {
           'steps', 'memoriesCreated', 'skillsCreated', 'durationMs', 'createdAt', 'updatedAt'
         ])
         && data.keys().hasOnly([
-          'ownerId', 'title', 'agentId', 'agentName', 'prompt', 'response', 'provider', 'model', 'status',
+          'ownerId', 'title', 'projectId', 'threadId', 'agentId', 'agentName', 'prompt', 'response', 'provider', 'model', 'status',
           'steps', 'memoriesCreated', 'skillsCreated', 'durationMs', 'createdAt', 'updatedAt'
         ])
         && isValidId(data.ownerId)
         && data.ownerId == request.auth.uid
         && (!('title' in data) || (data.title is string && data.title.size() >= 1 && data.title.size() <= 140))
+        && (!('projectId' in data) || (data.projectId is string && data.projectId.size() <= 128))
+        && (!('threadId' in data) || (data.threadId is string && data.threadId.size() <= 128))
         && (!('agentId' in data) || (data.agentId is string && data.agentId.size() <= 128))
         && (!('agentName' in data) || (data.agentName is string && data.agentName.size() <= 100))
         && data.prompt is string && data.prompt.size() >= 1 && data.prompt.size() <= 10000
@@ -292,7 +295,7 @@ service cloud.firestore {
         ])
         && data.keys().hasOnly([
           'ownerId', 'name', 'description', 'scheduleType', 'cronExpression',
-          'intervalMinutes', 'timezone', 'targetType', 'agentId', 'workflowId',
+          'intervalMinutes', 'timezone', 'targetType', 'agentId', 'workflowId', 'projectId',
           'prompt', 'notifyTelegram', 'enabled', 'runCount', 'lastStatus',
           'lastRunAt', 'lastOutput', 'nextRunAt', 'createdAt', 'updatedAt'
         ])
@@ -307,6 +310,7 @@ service cloud.firestore {
         && data.targetType is string && data.targetType.size() <= 24 && data.targetType in ['agent_prompt', 'workflow']
         && (!('agentId' in data) || (data.agentId is string && data.agentId.size() <= 128))
         && (!('workflowId' in data) || (data.workflowId is string && data.workflowId.size() <= 128))
+        && (!('projectId' in data) || (data.projectId is string && data.projectId.size() <= 128))
         && data.prompt is string && data.prompt.size() >= 1 && data.prompt.size() <= 8000
         && data.notifyTelegram is bool
         && data.enabled is bool
@@ -315,6 +319,28 @@ service cloud.firestore {
         && (!('lastRunAt' in data) || (data.lastRunAt is string && data.lastRunAt.size() <= 64))
         && (!('lastOutput' in data) || (data.lastOutput is string && data.lastOutput.size() <= 20000))
         && (!('nextRunAt' in data) || (data.nextRunAt is string && data.nextRunAt.size() <= 64))
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidProjectWorkspace(data) {
+      return data.keys().hasAll([
+          'ownerId', 'name', 'slug', 'description', 'instructions', 'color', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'name', 'slug', 'description', 'instructions', 'color',
+          'defaultAgentId', 'driveFolderId', 'driveFolderName', 'createdAt', 'updatedAt'
+        ])
+        && isValidId(data.ownerId)
+        && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 100
+        && data.slug is string && data.slug.size() >= 1 && data.slug.size() <= 64 && data.slug.matches('^[a-z0-9_\\-]+$')
+        && data.description is string && data.description.size() <= 500
+        && data.instructions is string && data.instructions.size() <= 8000
+        && data.color is string && data.color.size() <= 24 && data.color in ['slate', 'blue', 'emerald', 'amber', 'rose', 'indigo']
+        && (!('defaultAgentId' in data) || (data.defaultAgentId is string && data.defaultAgentId.size() <= 128))
+        && (!('driveFolderId' in data) || (data.driveFolderId is string && data.driveFolderId.size() <= 128))
+        && (!('driveFolderName' in data) || (data.driveFolderName is string && data.driveFolderName.size() <= 120))
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
     }
@@ -349,6 +375,35 @@ service cloud.firestore {
         );
       allow delete: if isOwner(userId) && isValidId(userId);
 
+      // Subcollection: Project Workspaces
+      match /projects/{projectId} {
+        allow get: if isOwner(userId) && isValidId(userId) && isValidId(projectId) && existing().ownerId == request.auth.uid;
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(projectId)
+          && isValidProjectWorkspace(incoming())
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && parentUserExists(userId);
+        allow update: if isOwner(userId)
+          && isValidId(userId)
+          && isValidId(projectId)
+          && isValidProjectWorkspace(incoming())
+          && existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            // Action: Update project workspace details, instructions, color, default agent, or Drive folder
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'name', 'slug', 'description', 'instructions', 'color',
+              'defaultAgentId', 'driveFolderId', 'driveFolderName', 'updatedAt'
+            ])
+          );
+        allow delete: if isOwner(userId) && isValidId(userId) && isValidId(projectId) && existing().ownerId == request.auth.uid;
+      }
+
       // Subcollection: Persistent Memories
       match /memories/{memoryId} {
         allow get: if isOwner(userId) && isValidId(userId) && isValidId(memoryId) && existing().ownerId == request.auth.uid;
@@ -369,9 +424,9 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            // Action: Edit memory content
+            // Action: Edit memory content or project assignment
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'title', 'content', 'category', 'importance', 'tags', 'updatedAt'
+              'title', 'content', 'category', 'importance', 'tags', 'projectId', 'updatedAt'
             ]) ||
             // Action: Record Drive sync file ID
             incoming().diff(existing()).affectedKeys().hasOnly([
@@ -477,7 +532,7 @@ service cloud.firestore {
           && (
             // Action: Rotate credential or update connector metadata
             incoming().diff(existing()).affectedKeys().hasOnly([
-              'label', 'baseUrl', 'defaultModel', 'maskedPreview',
+              'label', 'authMethod', 'baseUrl', 'defaultModel', 'maskedPreview',
               'ciphertext', 'iv', 'authTag', 'status', 'accountHandle', 'scopes', 'updatedAt'
             ]) ||
             // Action: Update connection health status
@@ -583,9 +638,15 @@ service cloud.firestore {
                 'response', 'status', 'steps', 'memoriesCreated', 'skillsCreated', 'durationMs', 'updatedAt'
               ])
             ) ||
-            // Action: Edit run title
+            // Action: Edit run title or move run to a project folder
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'title', 'projectId', 'updatedAt'
+            ]) ||
             incoming().diff(existing()).affectedKeys().hasOnly([
               'title', 'updatedAt'
+            ]) ||
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'projectId', 'updatedAt'
             ])
           );
         allow delete: if isOwner(userId) && isValidId(userId) && isValidId(runId) && existing().ownerId == request.auth.uid;
@@ -641,10 +702,10 @@ service cloud.firestore {
           && incoming().createdAt == existing().createdAt
           && incoming().updatedAt == request.time
           && (
-            // Action: Update schedule configuration or prompt
+            // Action: Update schedule configuration, project assignment, or prompt
             incoming().diff(existing()).affectedKeys().hasOnly([
               'name', 'description', 'scheduleType', 'cronExpression', 'intervalMinutes',
-              'timezone', 'targetType', 'agentId', 'workflowId', 'prompt',
+              'timezone', 'targetType', 'agentId', 'workflowId', 'projectId', 'prompt',
               'notifyTelegram', 'enabled', 'nextRunAt', 'updatedAt'
             ]) ||
             // Action: Toggle scheduled task active state

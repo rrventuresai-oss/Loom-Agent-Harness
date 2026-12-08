@@ -92,6 +92,10 @@
         "tags": {
           "type": "array"
         },
+        "projectId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "driveFileId": {
           "type": "string",
           "maxLength": 128
@@ -285,7 +289,7 @@
         },
         "authMethod": {
           "type": "string",
-          "enum": ["api_key", "oauth_login", "session_token", "webhook"],
+          "enum": ["api_key", "oauth_login", "session_token", "webhook", "email_password"],
           "maxLength": 24
         },
         "baseUrl": {
@@ -525,6 +529,14 @@
           "minLength": 1,
           "maxLength": 140
         },
+        "projectId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "threadId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "agentId": {
           "type": "string",
           "maxLength": 128
@@ -714,6 +726,10 @@
           "type": "string",
           "maxLength": 128
         },
+        "projectId": {
+          "type": "string",
+          "maxLength": 128
+        },
         "prompt": {
           "type": "string",
           "minLength": 1,
@@ -770,12 +786,83 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "ProjectWorkspace": {
+      "title": "ProjectWorkspace",
+      "description": "Dedicated business, client, or initiative workspace grouping chats, memories, instructions, and scheduled jobs.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 100
+        },
+        "slug": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[a-z0-9_\\-]+$"
+        },
+        "description": {
+          "type": "string",
+          "maxLength": 500
+        },
+        "instructions": {
+          "type": "string",
+          "maxLength": 8000
+        },
+        "color": {
+          "type": "string",
+          "enum": ["slate", "blue", "emerald", "amber", "rose", "indigo"],
+          "maxLength": 24
+        },
+        "defaultAgentId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "driveFolderId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "driveFolderName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "ownerId",
+        "name",
+        "slug",
+        "description",
+        "instructions",
+        "color",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
       "description": "Owner-only workspace settings and storage backend configuration."
+    },
+    "/users/{userId}/projects/{projectId}": {
+      "schema": { "$ref": "#/entities/ProjectWorkspace" },
+      "description": "Owner-only project workspaces grouping chat threads, context briefs, and project-scoped memories."
     },
     "/users/{userId}/memories/{memoryId}": {
       "schema": { "$ref": "#/entities/MemoryItem" },
@@ -803,7 +890,7 @@
     },
     "/users/{userId}/runs/{runId}": {
       "schema": { "$ref": "#/entities/AgentRun" },
-      "description": "Owner-only agent execution logs with editable run titles."
+      "description": "Owner-only agent execution logs with editable run titles, project grouping, and conversation threads."
     },
     "/users/{userId}/telegramBridges/{bridgeId}": {
       "schema": { "$ref": "#/entities/TelegramBridgeConfig" },

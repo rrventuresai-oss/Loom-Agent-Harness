@@ -3,7 +3,8 @@ export type MemoryCategory = 'fact' | 'preference' | 'procedure' | 'project' | '
 export type MemorySource = 'agent' | 'user' | 'workflow';
 export type SkillKind = 'prompt_template' | 'js_transform' | 'connector_action';
 export type VaultCategory = 'llm' | 'tool' | 'storage';
-export type VaultAuthMethod = 'api_key' | 'oauth_login' | 'session_token' | 'webhook';
+export type VaultAuthMethod = 'api_key' | 'oauth_login' | 'session_token' | 'webhook' | 'email_password';
+export type EmailLoginAuthMode = 'basic' | 'json_login' | 'saved_only' | 'imap_smtp';
 export type VaultStatus = 'connected' | 'error' | 'needs_reauth';
 
 export type AgentBotStyle = 'pulse' | 'analyst' | 'coder' | 'assistant';
@@ -31,6 +32,23 @@ export interface UserProfile {
   updatedAt?: unknown;
 }
 
+export type ProjectAccentColor = AgentAccentColor;
+
+export interface ProjectWorkspace {
+  id: string;
+  ownerId: string;
+  name: string;
+  slug: string;
+  description: string;
+  instructions: string;
+  color: ProjectAccentColor;
+  defaultAgentId?: string;
+  driveFolderId?: string;
+  driveFolderName?: string;
+  createdAt?: unknown;
+  updatedAt?: unknown;
+}
+
 export interface MemoryItem {
   id: string;
   ownerId: string;
@@ -40,6 +58,7 @@ export interface MemoryItem {
   importance: number;
   source: MemorySource;
   tags: string[];
+  projectId?: string;
   driveFileId?: string;
   createdAt?: unknown;
   updatedAt?: unknown;
@@ -164,6 +183,8 @@ export interface AgentRun {
   id: string;
   ownerId: string;
   title?: string;
+  projectId?: string;
+  threadId?: string;
   agentId?: string;
   agentName?: string;
   prompt: string;
@@ -218,6 +239,8 @@ export interface TelegramSyncEvent {
   pairedSenderLabel?: string;
   run?: {
     title: string;
+    projectId?: string;
+    threadId?: string;
     agentId?: string;
     agentName?: string;
     prompt: string;
@@ -231,6 +254,7 @@ export interface TelegramSyncEvent {
       category: MemoryCategory;
       importance: number;
       tags: string[];
+      projectId?: string;
       source: 'agent' | 'workflow';
     }>;
     skillMutations: Array<{
@@ -280,6 +304,7 @@ export interface ScheduledTask {
   targetType: ScheduledTaskTargetType;
   agentId?: string;
   workflowId?: string;
+  projectId?: string;
   prompt: string;
   notifyTelegram: boolean;
   enabled: boolean;
@@ -537,13 +562,118 @@ export const LLM_PROVIDER_CATALOG = [
   },
 ];
 
+export const EMAIL_PROVIDER_PRESETS: Array<{
+  id: string;
+  label: string;
+  imapHost: string;
+  imapPort: number;
+  smtpHost: string;
+  smtpPort: number;
+  secure: boolean;
+  hint: string;
+}> = [
+  {
+    id: 'gmail',
+    label: 'Gmail / Google Workspace',
+    imapHost: 'imap.gmail.com',
+    imapPort: 993,
+    smtpHost: 'smtp.gmail.com',
+    smtpPort: 465,
+    secure: true,
+    hint: 'Use a 16-character Google App Password (myaccount.google.com/apppasswords) for persistent access without OAuth expiry.',
+  },
+  {
+    id: 'outlook',
+    label: 'Outlook / Microsoft 365',
+    imapHost: 'outlook.office365.com',
+    imapPort: 993,
+    smtpHost: 'smtp.office365.com',
+    smtpPort: 587,
+    secure: false,
+    hint: 'Use your Outlook / Microsoft 365 email and app password with IMAP/SMTP enabled.',
+  },
+  {
+    id: 'icloud',
+    label: 'iCloud Mail',
+    imapHost: 'imap.mail.me.com',
+    imapPort: 993,
+    smtpHost: 'smtp.mail.me.com',
+    smtpPort: 587,
+    secure: false,
+    hint: 'Generate an app-specific password at appleid.apple.com.',
+  },
+  {
+    id: 'yahoo',
+    label: 'Yahoo Mail',
+    imapHost: 'imap.mail.yahoo.com',
+    imapPort: 993,
+    smtpHost: 'smtp.mail.yahoo.com',
+    smtpPort: 465,
+    secure: true,
+    hint: 'Use a Yahoo App Password from Account Security settings.',
+  },
+  {
+    id: 'fastmail',
+    label: 'Fastmail',
+    imapHost: 'imap.fastmail.com',
+    imapPort: 993,
+    smtpHost: 'smtp.fastmail.com',
+    smtpPort: 465,
+    secure: true,
+    hint: 'Create an IMAP/SMTP app password in Fastmail Settings > Privacy & Security.',
+  },
+  {
+    id: 'zoho',
+    label: 'Zoho Mail',
+    imapHost: 'imap.zoho.com',
+    imapPort: 993,
+    smtpHost: 'smtp.zoho.com',
+    smtpPort: 465,
+    secure: true,
+    hint: 'Enable IMAP access in Zoho Mail settings and use an app-specific password if 2FA is active.',
+  },
+  {
+    id: 'custom',
+    label: 'Custom IMAP / SMTP Server',
+    imapHost: '',
+    imapPort: 993,
+    smtpHost: '',
+    smtpPort: 465,
+    secure: true,
+    hint: 'Enter your mail provider IMAP and SMTP hostnames and ports.',
+  },
+];
+
 export const TOOL_CONNECTOR_CATALOG = [
+  {
+    provider: 'email_account',
+    name: 'Email Account (IMAP / SMTP Login)',
+    category: 'tool' as const,
+    baseUrl: 'imaps://imap.gmail.com:993',
+    supportsOAuthLogin: false,
+    supportsEmailLogin: true,
+    defaultAuthMethod: 'email_password' as VaultAuthMethod,
+    helperText:
+      'Save an email address and password / app password once for persistent inbox search, reading, drafts, and sending across reloads, cron jobs, and Telegram.',
+  },
+  {
+    provider: 'app_login',
+    name: 'App / Service Login (Email & Password)',
+    category: 'tool' as const,
+    baseUrl: 'https://app.example.com',
+    supportsOAuthLogin: false,
+    supportsEmailLogin: true,
+    defaultAuthMethod: 'email_password' as VaultAuthMethod,
+    helperText:
+      'Save an email and password login for any external app, portal, or API (HTTP Basic Auth, JSON login token exchange, or encrypted saved login for future access).',
+  },
   {
     provider: 'brave_search',
     name: 'Brave Search (LLM Context)',
     category: 'tool' as const,
     baseUrl: 'https://api.search.brave.com',
     supportsOAuthLogin: false,
+    supportsEmailLogin: false,
     helperText:
       'Live web search and LLM grounding via Brave Search /res/v1/llm/context using your X-Subscription-Token API key.',
   },
@@ -553,8 +683,9 @@ export const TOOL_CONNECTOR_CATALOG = [
     category: 'tool' as const,
     baseUrl: 'https://api.example.com',
     supportsOAuthLogin: false,
+    supportsEmailLogin: true,
     helperText:
-      'Public web browsing (web_browse) and general HTTP requests (http_request) are built-in. Add a named HTTPS API preset here when an endpoint needs an encrypted Bearer key or custom token.',
+      'Public web browsing (web_browse) and general HTTP requests (http_request) are built-in. Add a named HTTPS API preset with an API key, token, or saved email & password login.',
   },
   {
     provider: 'github',
@@ -562,7 +693,8 @@ export const TOOL_CONNECTOR_CATALOG = [
     category: 'tool' as const,
     baseUrl: 'https://api.github.com',
     supportsOAuthLogin: true,
-    helperText: 'Inspect repositories, issues, and pull requests directly from agent runs.',
+    supportsEmailLogin: true,
+    helperText: 'Inspect repositories, issues, and pull requests via OAuth, Personal Access Token, or saved email login.',
   },
   {
     provider: 'slack',
@@ -570,7 +702,8 @@ export const TOOL_CONNECTOR_CATALOG = [
     category: 'tool' as const,
     baseUrl: 'https://slack.com/api',
     supportsOAuthLogin: true,
-    helperText: 'Read channels and post structured summaries with your Slack workspace login or bot token.',
+    supportsEmailLogin: true,
+    helperText: 'Read channels and post structured summaries with OAuth, bot token, or saved email login.',
   },
   {
     provider: 'notion',
@@ -578,7 +711,8 @@ export const TOOL_CONNECTOR_CATALOG = [
     category: 'tool' as const,
     baseUrl: 'https://api.notion.com/v1',
     supportsOAuthLogin: true,
-    helperText: 'Search pages and databases in your Notion workspace.',
+    supportsEmailLogin: true,
+    helperText: 'Search pages and databases in your Notion workspace via OAuth, integration token, or saved email login.',
   },
   {
     provider: 'linear',
@@ -586,7 +720,8 @@ export const TOOL_CONNECTOR_CATALOG = [
     category: 'tool' as const,
     baseUrl: 'https://api.linear.app/graphql',
     supportsOAuthLogin: true,
-    helperText: 'Query and triage engineering issues via Linear GraphQL API.',
+    supportsEmailLogin: true,
+    helperText: 'Query and triage engineering issues via Linear GraphQL API or saved email login.',
   },
   {
     provider: 'custom_api',
@@ -594,7 +729,8 @@ export const TOOL_CONNECTOR_CATALOG = [
     category: 'tool' as const,
     baseUrl: 'https://api.example.com/v1',
     supportsOAuthLogin: false,
-    helperText: 'Connect any HTTPS API with a bearer token or session token stored encrypted in Vault.',
+    supportsEmailLogin: true,
+    helperText: 'Connect any HTTPS API with a bearer token, session token, or saved email & password login encrypted in Vault.',
   },
 ];
 
@@ -721,6 +857,52 @@ export const BLUEPRINT_LIMITS = {
   taskCronMax: 64,
   taskPromptMax: 8000,
   taskOutputMax: 20000,
+  projectNameMax: 100,
+  projectSlugMax: 64,
+  projectDescMax: 500,
+  projectInstructionsMax: 8000,
+};
+
+export const PROJECT_COLOR_STYLES: Record<
+  ProjectAccentColor,
+  { dot: string; badge: string; border: string; label: string }
+> = {
+  blue: {
+    dot: 'bg-blue-500',
+    badge: 'bg-blue-50 text-blue-700 border-blue-200 dark:bg-blue-950/50 dark:text-blue-300 dark:border-blue-800',
+    border: 'border-l-blue-500',
+    label: 'Blue',
+  },
+  emerald: {
+    dot: 'bg-emerald-500',
+    badge: 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/50 dark:text-emerald-300 dark:border-emerald-800',
+    border: 'border-l-emerald-500',
+    label: 'Emerald',
+  },
+  amber: {
+    dot: 'bg-amber-500',
+    badge: 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/50 dark:text-amber-300 dark:border-amber-800',
+    border: 'border-l-amber-500',
+    label: 'Amber',
+  },
+  rose: {
+    dot: 'bg-rose-500',
+    badge: 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/50 dark:text-rose-300 dark:border-rose-800',
+    border: 'border-l-rose-500',
+    label: 'Rose',
+  },
+  indigo: {
+    dot: 'bg-indigo-500',
+    badge: 'bg-indigo-50 text-indigo-700 border-indigo-200 dark:bg-indigo-950/50 dark:text-indigo-300 dark:border-indigo-800',
+    border: 'border-l-indigo-500',
+    label: 'Indigo',
+  },
+  slate: {
+    dot: 'bg-slate-500',
+    badge: 'bg-slate-100 text-slate-700 border-slate-200 dark:bg-slate-800 dark:text-slate-300 dark:border-slate-700',
+    border: 'border-l-slate-400',
+    label: 'Slate',
+  },
 };
 
 export function sanitizeSlug(input: string): string {
@@ -730,6 +912,16 @@ export function sanitizeSlug(input: string): string {
     .replace(/^_+|_+$/g, '')
     .slice(0, BLUEPRINT_LIMITS.skillSlugMax);
   return cleaned || `skill_${Date.now().toString(36)}`;
+}
+
+export function sanitizeProjectSlug(input: string): string {
+  const cleaned = input
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .replace(/-{2,}/g, '-')
+    .slice(0, BLUEPRINT_LIMITS.projectSlugMax);
+  return cleaned || `project-${Date.now().toString(36).slice(-4)}`;
 }
 
 export function sanitizeAgentHandle(input: string): string {

@@ -11,32 +11,32 @@ const CAPABILITIES = [
   {
     icon: GitBranch,
     title: 'Multi-LLM Routing',
-    detail: 'Run built-in Gemini 4 Hydrogen or connect DeepSeek, ChatGPT, Claude, OpenRouter, Groq, and xAI from one harness.',
+    detail: 'Bring your own API keys for OpenRouter, OpenAI, Anthropic Claude, DeepSeek, Groq, xAI, or optional Gemini from one unified workspace.',
   },
   {
     icon: Brain,
-    title: 'Persistent Memory',
-    detail: 'Long-term facts, preferences, and procedures stored privately in Firestore and recalled automatically on every run.',
+    title: 'Project Workspaces & Memory',
+    detail: 'Isolate chats, standing briefs, and long-term memories by client or project with automatic recall on every turn.',
   },
   {
     icon: Wrench,
     title: 'Self-Improving Skill Forge',
-    detail: 'The agent authors, tests, and upgrades reusable prompt and JavaScript transform skills on demand.',
+    detail: 'Build, test, and refine reusable prompt templates, sandboxed JavaScript transforms, and API actions on demand.',
   },
   {
     icon: KeyRound,
     title: 'Encrypted Connector Vault',
-    detail: 'Add external tools via one-click OAuth login or API tokens encrypted server-side with AES-256-GCM.',
+    detail: 'Connect external LLM and tool credentials encrypted server-side with AES-256-GCM bound to your account.',
   },
   {
     icon: FolderSync,
-    title: 'Firebase + Google Drive Storage',
-    detail: 'Real-time cloud persistence in Firestore paired with optional Google Drive workspace syncing and snapshots.',
+    title: 'Autonomous Bots, Cron & Telegram',
+    detail: 'Create custom bots with dedicated virtual filesystems, recurring scheduled jobs, and remote Telegram control.',
   },
   {
     icon: ShieldCheck,
-    title: 'Verified Owner Isolation',
-    detail: 'Every vault secret, memory, skill, and workflow is cryptographically bound to your signed-in account.',
+    title: 'Verified Account Isolation',
+    detail: 'Every vault secret, project, memory, skill, and workflow is strictly scoped to your signed-in account.',
   },
 ];
 
@@ -48,8 +48,8 @@ export function AuthGate({ onSignIn, busy, error }: AuthGateProps) {
           Loom
         </span>
         <nav className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-400">
+          <span>Project Workspaces</span>
           <span>Multi-LLM Harness</span>
-          <span>Persistent Memory</span>
           <span>Skill Forge</span>
           <span>Connector Vault</span>
         </nav>
@@ -67,7 +67,7 @@ export function AuthGate({ onSignIn, busy, error }: AuthGateProps) {
             One modular agent harness across every LLM and tool.
           </h1>
           <p className="text-base text-slate-600 dark:text-slate-300 leading-relaxed max-w-xl">
-            Connect DeepSeek, ChatGPT, Claude, OpenRouter, or built-in Gemini. Give your agent persistent Firebase memory, optional Google Drive file storage, an encrypted connector vault, and a self-improving skill forge.
+            Connect OpenRouter, OpenAI, Anthropic, DeepSeek, Groq, or xAI. Organize work into isolated Project Workspaces with persistent memory, custom AI bots, recurring cron schedules, and an encrypted connector vault.
           </p>
 
           <div className="pt-2 space-y-3">

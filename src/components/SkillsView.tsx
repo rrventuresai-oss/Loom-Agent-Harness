@@ -7,7 +7,7 @@ import { sanitizeSlug } from '../types/loom';
 interface SkillsViewProps {
   skills: SkillItem[];
   vaultEntries: VaultEntry[];
-  activeProviderOption: LlmProviderOption;
+  activeProviderOption: LlmProviderOption | null;
   selectedModel: string;
   onCreateSkill: (input: {
     name: string;
@@ -136,6 +136,11 @@ export function SkillsView({
       if (testInputJson.trim()) {
         parsed = JSON.parse(testInputJson) as Record<string, unknown>;
       }
+      if (selectedSkill.kind === 'prompt_template' && !activeProviderOption) {
+        throw new Error(
+          'No LLM provider selected. Connect an LLM provider in Vault or select one in the Console toolbar first.'
+        );
+      }
       const res = await authenticatedApiFetch<{ output: string; durationMs: number }>(
         '/api/skills/test',
         {
@@ -143,9 +148,9 @@ export function SkillsView({
           body: {
             skill: selectedSkill,
             inputs: parsed,
-            provider: activeProviderOption.provider,
+            provider: activeProviderOption?.provider || '',
             model: selectedModel,
-            vaultLlm: activeProviderOption.vaultEntry
+            vaultLlm: activeProviderOption?.vaultEntry
               ? {
                   baseUrl: activeProviderOption.vaultEntry.baseUrl,
                   ciphertext: activeProviderOption.vaultEntry.ciphertext,
@@ -171,6 +176,11 @@ export function SkillsView({
     setError(null);
     setNotice(null);
     try {
+      if (!activeProviderOption) {
+        throw new Error(
+          'No LLM provider selected. Connect an LLM provider in Vault or select one in the Console toolbar first.'
+        );
+      }
       const upgraded = await authenticatedApiFetch<{
         description: string;
         implementation: string;

@@ -11,6 +11,14 @@ import {
   type UnifiedToolDefinition,
   runLlmTurn,
 } from './llmProviders.ts';
+import {
+  buildBasicAuthHeader,
+  exchangeEmailLoginForAuthHeaders,
+  listEmailMessages,
+  parseEmailPasswordSecret,
+  readEmailMessage,
+  sendOrDraftEmailMessage,
+} from './emailConnector.ts';
 import { validateOutboundUrl } from './ssrf.ts';
 import { decryptVaultSecret } from './vaultCrypto.ts';
 import { executeHttpRequest, fetchWebPage } from './webConnector.ts';
@@ -22,6 +30,16 @@ export interface AgentMemoryContext {
   category: 'fact' | 'preference' | 'procedure' | 'project' | 'reflection';
   importance: number;
   tags: string[];
+  projectId?: string;
+}
+
+export interface AgentProjectContext {
+  id: string;
+  name: string;
+  slug: string;
+  description: string;
+  instructions: string;
+  driveFolderId?: string;
 }
 
 export interface AgentSkillContext {
@@ -42,8 +60,9 @@ export interface AgentVaultConnectorContext {
   label: string;
   provider: string;
   category: 'llm' | 'tool' | 'storage';
-  authMethod: 'api_key' | 'oauth_login' | 'session_token' | 'webhook';
+  authMethod: 'api_key' | 'oauth_login' | 'session_token' | 'webhook' | 'email_password';
   baseUrl: string;
+  accountHandle?: string;
   ciphertext: string;
   iv: string;
   authTag: string;
@@ -65,6 +84,7 @@ export interface NewMemoryMutation {
   importance: number;
   tags: string[];
   source: 'agent' | 'workflow';
+  projectId?: string;
 }
 
 export interface SkillMutation {
@@ -222,8 +242,24 @@ async function executeConnectorRequest(params: {
     'User-Agent': 'Loom-Agent-Harness/1.0',
   };
 
+  const emailCred =
+    connector.authMethod === 'email_password' ? parseEmailPasswordSecret(secret) : null;
+
+  if (connector.provider === 'email_account' || emailCred?.authMode === 'imap_smtp') {
+    throw new Error(
+      `Connector "${connector.label}" is an Email (IMAP/SMTP) account. Use email_list_messages, email_read_message, or email_send_or_draft instead of HTTP call_connector.`
+    );
+  }
+
   if (connector.authMethod === 'webhook' || secret === '__NO_AUTH_PUBLIC__') {
     // Public / unauthenticated endpoint or webhook URL itself carries secret
+  } else if (emailCred) {
+    if (emailCred.authMode === 'json_login') {
+      const loginHeaders = await exchangeEmailLoginForAuthHeaders(emailCred, connector.baseUrl);
+      Object.assign(headers, loginHeaders);
+    } else if (emailCred.authMode === 'basic') {
+      headers.Authorization = buildBasicAuthHeader(emailCred.email, emailCred.password);
+    }
   } else if (connector.provider === 'brave_search') {
     headers['Accept-Encoding'] = 'gzip';
     headers['X-Subscription-Token'] = secret;
@@ -350,8 +386,16 @@ function buildCoreTools(options: {
   hasComputer: boolean;
   workspaceConnections: GoogleWorkspaceConnectionContext[];
   hasConnectors: boolean;
+  hasEmailAccounts: boolean;
 }): UnifiedToolDefinition[] {
-  const { enableWebConnector, hasBraveSearch, hasComputer, workspaceConnections, hasConnectors } = options;
+  const {
+    enableWebConnector,
+    hasBraveSearch,
+    hasComputer,
+    workspaceConnections,
+    hasConnectors,
+    hasEmailAccounts,
+  } = options;
   const tools: UnifiedToolDefinition[] = [
     {
       name: 'save_memory',
@@ -598,7 +642,7 @@ function buildCoreTools(options: {
     tools.push({
       name: 'call_connector',
       description:
-        'Invoke an authenticated external tool connector stored in the Vault (e.g., GitHub, Slack, Notion, Linear, HTTP preset, or custom REST API). Credentials are injected securely on the server.',
+        'Invoke an authenticated external tool connector stored in the Vault (e.g., GitHub, Slack, Notion, Linear, HTTP preset, saved email/password API login, or custom REST API). Credentials are injected securely on the server.',
       parameters: {
         type: 'object',
         properties: {
@@ -610,6 +654,63 @@ function buildCoreTools(options: {
         required: ['connectorLabel', 'method', 'path'],
       },
     });
+  }
+
+  if (hasEmailAccounts) {
+    tools.push(
+      {
+        name: 'email_list_messages',
+        description:
+          'List or search recent emails in a saved persistent Email Account (IMAP) stored in Connector Vault.',
+        parameters: {
+          type: 'object',
+          properties: {
+            account: {
+              type: 'string',
+              description: 'Optional email address or Vault connection label (defaults to first connected email account)',
+            },
+            mailbox: { type: 'string', description: 'Mailbox folder name (default "INBOX")' },
+            query: { type: 'string', description: 'Optional keyword to search subject, sender, or body' },
+            unreadOnly: { type: 'boolean', description: 'If true, only return unread messages' },
+            maxResults: { type: 'integer', description: 'Max emails to return (default 10, max 20)' },
+          },
+        },
+      },
+      {
+        name: 'email_read_message',
+        description: 'Read the full headers and plain-text body of an email message by UID from a saved Email Account (IMAP).',
+        parameters: {
+          type: 'object',
+          properties: {
+            uid: { type: 'integer', description: 'Email UID returned by email_list_messages' },
+            account: { type: 'string', description: 'Optional email address or Vault connection label' },
+            mailbox: { type: 'string', description: 'Mailbox folder name (default "INBOX")' },
+          },
+          required: ['uid'],
+        },
+      },
+      {
+        name: 'email_send_or_draft',
+        description:
+          'Save an email draft (default) or send an email via SMTP from a saved Email Account in Connector Vault. Use action="draft" unless the user explicitly instructed to send the email immediately.',
+        parameters: {
+          type: 'object',
+          properties: {
+            action: {
+              type: 'string',
+              enum: ['draft', 'send'],
+              description: 'Use "draft" to save to Drafts safely, or "send" only when the user explicitly asks to send now',
+            },
+            to: { type: 'string', description: 'Recipient email address(es)' },
+            subject: { type: 'string', description: 'Email subject line' },
+            body: { type: 'string', description: 'Plain-text email body' },
+            cc: { type: 'string', description: 'Optional CC email address(es)' },
+            account: { type: 'string', description: 'Optional sender email address or Vault connection label' },
+          },
+          required: ['action', 'to', 'subject', 'body'],
+        },
+      }
+    );
   }
 
   if (workspaceConnections.length > 0) {
@@ -789,6 +890,7 @@ export async function runAgentLoop(params: {
   connectors: AgentVaultConnectorContext[];
   documents?: AgentDocumentContext[];
   agentProfile?: AgentPersonaContext;
+  projectContext?: AgentProjectContext;
   computerFiles?: VirtualComputerFile[];
   enableMemory: boolean;
   enableSelfImprove: boolean;
@@ -805,9 +907,24 @@ export async function runAgentLoop(params: {
   const pendingWorkspaceActions: PendingWorkspaceAction[] = [];
   const usedSkillIds = new Set<string>();
 
-  const workingMemories = [...params.memories];
+  const activeProject = params.projectContext?.id ? params.projectContext : undefined;
+  const workingMemories: AgentMemoryContext[] = activeProject
+    ? [
+        ...params.memories
+          .filter((m) => m.projectId === activeProject.id)
+          .sort((a, b) => (b.importance || 0) - (a.importance || 0)),
+        ...params.memories
+          .filter((m) => !m.projectId)
+          .sort((a, b) => (b.importance || 0) - (a.importance || 0)),
+      ]
+    : [
+        ...params.memories.filter((m) => !m.projectId),
+        ...params.memories.filter((m) => Boolean(m.projectId)),
+      ];
   const workingSkills = [...params.skills];
   const toolConnectors = params.connectors.filter((c) => c.category === 'tool');
+  const emailAccountConnectors = toolConnectors.filter((c) => c.provider === 'email_account');
+  const httpToolConnectors = toolConnectors.filter((c) => c.provider !== 'email_account');
   const braveConnector = toolConnectors.find((c) => c.provider === 'brave_search');
   const enableWebConnector = params.enableWebConnector !== false;
   const activePersona = params.agentProfile;
@@ -842,9 +959,20 @@ export async function runAgentLoop(params: {
     params.enableMemory && workingMemories.length > 0
       ? workingMemories
           .slice(0, 20)
-          .map((m) => `- [${m.category} | P${m.importance}] ${m.title}: ${m.content.slice(0, 350)}`)
+          .map((m) => {
+            const scopeTag = activeProject
+              ? m.projectId === activeProject.id
+                ? 'PROJECT'
+                : 'GLOBAL'
+              : m.projectId
+                ? 'PROJECT'
+                : 'GLOBAL';
+            return `- [${scopeTag} | ${m.category} | P${m.importance}] ${m.title}: ${m.content.slice(0, 350)}`;
+          })
           .join('\n')
-      : 'No persistent memories loaded yet.';
+      : activeProject
+        ? `No persistent memories loaded for project "${activeProject.name}" yet.`
+        : 'No persistent memories loaded yet.';
 
   const skillBlock =
     activeSkillsSummary(workingSkills);
@@ -863,8 +991,15 @@ export async function runAgentLoop(params: {
 
   const connectorBlock =
     toolConnectors.length > 0
-      ? toolConnectors.map((c) => `- "${c.label}" (provider=${c.provider}, baseUrl=${c.baseUrl})`).join('\n')
-      : 'No Vault API connectors stored.';
+      ? toolConnectors
+          .map(
+            (c) =>
+              `- "${c.label}" (provider=${c.provider}, auth=${c.authMethod}${
+                c.accountHandle ? `, login=${c.accountHandle}` : ''
+              }, baseUrl=${c.baseUrl})`
+          )
+          .join('\n')
+      : 'No Vault API connectors or saved email logins stored.';
 
   const workspaceBlock =
     workspaceConnections.length > 0
@@ -893,6 +1028,22 @@ ${activePersona.systemPrompt}
     : `You are Loom, a modular, autonomous, self-improving AI agent running inside the user's private workspace.
 `;
 
+  const projectBlock = activeProject
+    ? `\n\n--- ACTIVE PROJECT WORKSPACE ---
+Project Name: ${activeProject.name} (slug: ${activeProject.slug})${
+        activeProject.description ? `\nDescription: ${activeProject.description}` : ''
+      }${
+        activeProject.instructions
+          ? `\nProject Brief & Standing Instructions:\n${activeProject.instructions}`
+          : ''
+      }${
+        activeProject.driveFolderId
+          ? `\nPreferred Google Drive Folder ID: ${activeProject.driveFolderId}`
+          : ''
+      }
+Stay tightly aligned with this project's goals, voice, and context. Any memories you save via save_memory during this chat will automatically be tagged to "${activeProject.name}" and isolated from other projects.`
+    : '';
+
   const systemInstruction = `${personaHeader}Active LLM engine: ${params.llmConfig.provider} / ${params.llmConfig.model}.
 
 Capabilities & Behavior:
@@ -906,7 +1057,7 @@ Capabilities & Behavior:
   }
 5. ${virtualComputer ? `Dedicated Isolated Computer (${virtualComputer.getHomeDir()}): ACTIVE. Use computer_ls, computer_read_file, computer_write_file, computer_delete_file, and computer_terminal (supports ls, cat, grep, node, curl, echo) to create scripts, run code, and persist files in your computer.` : 'Dedicated Agent Computer: Not enabled for this base session.'}
 6. The user can attach local documents or Drive documents directly in the message bar. When asked to review, edit, or update an attached document, use its contents directly; if Google Drive is connected and the user wants to save/update it in Drive, call propose_drive_write (with existingFileId if updating an existing Drive document).
-7. Be direct, thorough, and grounded in actual tool outputs. Never fabricate tool results.
+7. Be direct, thorough, and grounded in actual tool outputs. Never fabricate tool results.${projectBlock}
 
 --- PERSISTENT MEMORY SNAPSHOT ---
 ${memoryBlock}
@@ -929,7 +1080,8 @@ ${workspaceBlock}${
     hasBraveSearch: Boolean(braveConnector),
     hasComputer: Boolean(virtualComputer),
     workspaceConnections,
-    hasConnectors: toolConnectors.length > 0,
+    hasConnectors: httpToolConnectors.length > 0,
+    hasEmailAccounts: emailAccountConnectors.length > 0,
   }).filter((t) => {
     if (!params.enableMemory && (t.name === 'save_memory' || t.name === 'recall_memory')) return false;
     if (!params.enableSelfImprove && (t.name === 'create_skill' || t.name === 'improve_skill')) return false;
@@ -1088,10 +1240,17 @@ ${workspaceBlock}${
             importance,
             tags,
             source: 'agent',
+            ...(activeProject ? { projectId: activeProject.id } : {}),
           };
           newMemories.push(mutation);
           workingMemories.unshift({ id: `pending_${newMemories.length}`, ...mutation });
-          toolOutput = JSON.stringify({ ok: true, saved: title, category, importance });
+          toolOutput = JSON.stringify({
+            ok: true,
+            saved: title,
+            category,
+            importance,
+            project: activeProject?.name || 'global',
+          });
         } else if (tc.name === 'recall_memory') {
           const q = String(tc.args.query || '').toLowerCase();
           const cat = tc.args.category ? String(tc.args.category) : '';
@@ -1272,8 +1431,20 @@ ${workspaceBlock}${
               { ciphertext: connector.ciphertext, iv: connector.iv, authTag: connector.authTag },
               params.ownerUid
             );
+            const emailCred =
+              connector.authMethod === 'email_password' ? parseEmailPasswordSecret(secret) : null;
             if (connector.authMethod !== 'webhook' && secret !== '__NO_AUTH_PUBLIC__') {
-              if (connector.provider === 'brave_search') {
+              if (emailCred) {
+                if (emailCred.authMode === 'json_login') {
+                  const loginHeaders = await exchangeEmailLoginForAuthHeaders(emailCred, connector.baseUrl);
+                  customHeaders = { ...customHeaders, ...loginHeaders };
+                } else if (emailCred.authMode === 'basic') {
+                  customHeaders = {
+                    ...customHeaders,
+                    Authorization: buildBasicAuthHeader(emailCred.email, emailCred.password),
+                  };
+                }
+              } else if (connector.provider === 'brave_search') {
                 customHeaders = {
                   ...customHeaders,
                   Accept: 'application/json',
@@ -1303,8 +1474,11 @@ ${workspaceBlock}${
           toolOutput = JSON.stringify(httpRes);
         } else if (tc.name === 'call_connector') {
           const labelQuery = String(tc.args.connectorLabel || '').toLowerCase();
-          const connector = toolConnectors.find(
-            (c) => c.label.toLowerCase() === labelQuery || c.provider.toLowerCase() === labelQuery
+          const connector = httpToolConnectors.find(
+            (c) =>
+              c.label.toLowerCase() === labelQuery ||
+              c.provider.toLowerCase() === labelQuery ||
+              (c.accountHandle && c.accountHandle.toLowerCase() === labelQuery)
           );
           if (!connector) {
             throw new Error(`Connector "${tc.args.connectorLabel}" not found in Vault.`);
@@ -1320,6 +1494,67 @@ ${workspaceBlock}${
             pathSuffix: String(tc.args.path || ''),
             body,
           });
+        } else if (
+          tc.name === 'email_list_messages' ||
+          tc.name === 'email_read_message' ||
+          tc.name === 'email_send_or_draft'
+        ) {
+          if (emailAccountConnectors.length === 0) {
+            throw new Error('No persistent Email Account (IMAP/SMTP) is connected in Connector Vault.');
+          }
+          const accountHint = tc.args.account ? String(tc.args.account).trim().toLowerCase() : '';
+          const matchedConnector = accountHint
+            ? emailAccountConnectors.find(
+                (c) =>
+                  c.label.toLowerCase() === accountHint ||
+                  (c.accountHandle && c.accountHandle.toLowerCase() === accountHint) ||
+                  c.label.toLowerCase().includes(accountHint) ||
+                  (c.accountHandle && c.accountHandle.toLowerCase().includes(accountHint))
+              )
+            : emailAccountConnectors[0];
+          if (!matchedConnector) {
+            throw new Error(
+              `Saved email account "${tc.args.account}" not found. Available: ${emailAccountConnectors
+                .map((c) => `${c.label}${c.accountHandle ? ` (${c.accountHandle})` : ''}`)
+                .join(', ')}`
+            );
+          }
+          const rawSecret = decryptVaultSecret(
+            {
+              ciphertext: matchedConnector.ciphertext,
+              iv: matchedConnector.iv,
+              authTag: matchedConnector.authTag,
+            },
+            params.ownerUid
+          );
+          const emailCred = parseEmailPasswordSecret(rawSecret);
+          if (!emailCred) {
+            throw new Error(`Unable to parse encrypted credentials for email account "${matchedConnector.label}".`);
+          }
+          if (tc.name === 'email_list_messages') {
+            const listRes = await listEmailMessages(emailCred, {
+              mailbox: tc.args.mailbox ? String(tc.args.mailbox) : undefined,
+              query: tc.args.query ? String(tc.args.query) : undefined,
+              unreadOnly: Boolean(tc.args.unreadOnly),
+              maxResults: tc.args.maxResults !== undefined ? Number(tc.args.maxResults) : undefined,
+            });
+            toolOutput = JSON.stringify(listRes);
+          } else if (tc.name === 'email_read_message') {
+            const readRes = await readEmailMessage(emailCred, {
+              mailbox: tc.args.mailbox ? String(tc.args.mailbox) : undefined,
+              uid: Number(tc.args.uid),
+            });
+            toolOutput = JSON.stringify(readRes);
+          } else {
+            const sendRes = await sendOrDraftEmailMessage(emailCred, {
+              action: tc.args.action === 'send' ? 'send' : 'draft',
+              to: String(tc.args.to || ''),
+              subject: String(tc.args.subject || ''),
+              body: String(tc.args.body || ''),
+              cc: tc.args.cc ? String(tc.args.cc) : undefined,
+            });
+            toolOutput = JSON.stringify(sendRes);
+          }
         } else if (tc.name === 'workspace_list_accounts') {
           toolOutput = JSON.stringify({
             count: workspaceConnections.length,

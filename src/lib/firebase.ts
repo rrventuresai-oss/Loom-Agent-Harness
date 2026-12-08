@@ -241,10 +241,10 @@ export async function logoutUser(): Promise<void> {
   await signOut(auth);
 }
 
-export async function getFreshFirebaseIdToken(): Promise<string> {
+export async function getFreshFirebaseIdToken(forceRefresh = false): Promise<string> {
   const user = auth.currentUser;
   if (!user) {
     throw new Error('Please sign in with Google first.');
   }
-  return user.getIdToken();
+  return user.getIdToken(forceRefresh);
 }

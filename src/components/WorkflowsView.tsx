@@ -104,6 +104,9 @@ export function WorkflowsView({
 
   const selectedWorkflow = workflows.find((w) => w.id === selectedId) ?? workflows[0] ?? null;
 
+  const defaultStepOption =
+    providerOptions.find((o) => !o.isBuiltIn) || providerOptions[0];
+
   function startNewWorkflow() {
     setSelectedId(null);
     setName('New Modular Pipeline');
@@ -113,8 +116,9 @@ export function WorkflowsView({
         id: generateDocId('st'),
         title: 'Step 1: Analyze Input',
         type: 'llm',
-        provider: 'gemini',
-        model: 'gemini-4-hydrogen',
+        provider: defaultStepOption?.provider || '',
+        model: defaultStepOption?.model || '',
+        vaultEntryId: defaultStepOption?.vaultEntry?.id,
         promptTemplate: 'Analyze and structure the following request:\n\n{{input}}',
       },
     ]);
@@ -138,7 +142,13 @@ export function WorkflowsView({
       const id = await onCreateWorkflow({
         name: tpl.name,
         description: tpl.description,
-        steps: tpl.steps.map((s) => ({ ...s, id: generateDocId('st') })),
+        steps: tpl.steps.map((s) => ({
+          ...s,
+          id: generateDocId('st'),
+          provider: defaultStepOption?.provider || s.provider,
+          model: defaultStepOption?.model || s.model,
+          vaultEntryId: defaultStepOption?.vaultEntry?.id,
+        })),
       });
       setSelectedId(id);
       setEditing(false);
@@ -173,8 +183,9 @@ export function WorkflowsView({
         id: generateDocId('st'),
         title: `Step ${prev.length + 1}`,
         type: 'llm',
-        provider: 'gemini',
-        model: 'gemini-4-hydrogen',
+        provider: defaultStepOption?.provider || '',
+        model: defaultStepOption?.model || '',
+        vaultEntryId: defaultStepOption?.vaultEntry?.id,
         promptTemplate: 'Build on the previous step output:\n\n{{prev_output}}',
       },
     ]);

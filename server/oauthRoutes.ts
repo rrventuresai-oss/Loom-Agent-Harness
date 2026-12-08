@@ -79,7 +79,7 @@ function renderCallbackHtml(payload: { ok: boolean; provider: string; claimId?: 
       (function() {
         var msg = ${safePayload};
         if (window.opener) {
-          window.opener.postMessage({ type: 'OAUTH_AUTH_SUCCESS', payload: msg }, '*');
+          window.opener.postMessage({ type: 'OAUTH_AUTH_SUCCESS', payload: msg }, window.location.origin);
           setTimeout(function() { window.close(); }, 350);
         }
       })();

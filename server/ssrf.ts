@@ -43,21 +43,12 @@ function isPrivateIp(ip: string): boolean {
   return true;
 }
 
-export async function validateOutboundUrl(rawUrl: string, allowedHosts?: string[]): Promise<URL> {
-  let parsed: URL;
-  try {
-    parsed = new URL(rawUrl);
-  } catch {
-    throw new Error('Invalid URL format.');
-  }
-
-  if (parsed.protocol !== 'https:') {
-    throw new Error('Only HTTPS endpoints are permitted for outbound connections.');
-  }
-
-  const host = parsed.hostname.toLowerCase();
+export async function validateOutboundHost(rawHost: string, allowedHosts?: string[]): Promise<string> {
+  const host = (rawHost || '').trim().toLowerCase().replace(/^\[|\]$/g, '');
   if (
     !host ||
+    host.length > 253 ||
+    /[\s/@:?#\\]/.test(host) ||
     BLOCKED_HOSTNAMES.has(host) ||
     host.endsWith('.local') ||
     host.endsWith('.internal') ||
@@ -77,7 +68,7 @@ export async function validateOutboundUrl(rawUrl: string, allowedHosts?: string[
     if (isPrivateIp(host)) {
       throw new Error('Connections to private or loopback IP addresses are blocked.');
     }
-    return parsed;
+    return host;
   }
 
   try {
@@ -97,5 +88,21 @@ export async function validateOutboundUrl(rawUrl: string, allowedHosts?: string[
     throw new Error(`DNS lookup failed for ${host}.`);
   }
 
+  return host;
+}
+
+export async function validateOutboundUrl(rawUrl: string, allowedHosts?: string[]): Promise<URL> {
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new Error('Invalid URL format.');
+  }
+
+  if (parsed.protocol !== 'https:') {
+    throw new Error('Only HTTPS endpoints are permitted for outbound connections.');
+  }
+
+  await validateOutboundHost(parsed.hostname, allowedHosts);
   return parsed;
 }

@@ -3,6 +3,7 @@ import { type VirtualComputerFile } from './agentComputer.ts';
 import {
   type AgentMemoryContext,
   type AgentPersonaContext,
+  type AgentProjectContext,
   type AgentSkillContext,
   type AgentTraceStep,
   type AgentVaultConnectorContext,
@@ -46,6 +47,7 @@ export interface TelegramContextSnapshot {
   vaultLlms: SyncedVaultLlmEntry[];
   defaultAgentId?: string;
   agents: SyncedAgentEntry[];
+  projects?: AgentProjectContext[];
   memories: AgentMemoryContext[];
   skills: AgentSkillContext[];
   connectors: AgentVaultConnectorContext[];
@@ -74,6 +76,8 @@ export interface TelegramSyncEvent {
   pairedSenderLabel?: string;
   run?: {
     title: string;
+    projectId?: string;
+    threadId?: string;
     agentId?: string;
     agentName?: string;
     prompt: string;
@@ -98,6 +102,7 @@ export interface TelegramSyncEvent {
 interface ChatSessionState {
   history: Array<{ role: 'user' | 'assistant'; content: string }>;
   activeAgentId?: string;
+  activeProjectId?: string;
   busy: boolean;
 }
 
@@ -306,29 +311,44 @@ function resolveSyncedLlmConfig(
 ): ProviderRuntimeConfig {
   const ctx = state.context;
   let chosenEntry: SyncedVaultLlmEntry | undefined;
-  let desiredProvider = ctx.defaultProvider || 'gemini';
-  let desiredModel = ctx.defaultModel || 'gemini-4-hydrogen';
+  let desiredProvider = (ctx.defaultProvider || '').trim();
+  let desiredModel = (ctx.defaultModel || '').trim();
 
   if (targetAgent) {
-    desiredProvider = targetAgent.provider || desiredProvider;
-    desiredModel = targetAgent.model || desiredModel;
+    desiredProvider = (targetAgent.provider || desiredProvider).trim();
+    desiredModel = (targetAgent.model || desiredModel).trim();
     if (targetAgent.vaultEntryId) {
       chosenEntry = ctx.vaultLlms.find((v) => v.id === targetAgent.vaultEntryId);
     }
-    if (!chosenEntry && desiredProvider !== 'gemini') {
+    if (!chosenEntry && desiredProvider && desiredProvider !== 'gemini') {
       chosenEntry = ctx.vaultLlms.find((v) => v.provider === desiredProvider);
     }
   } else if (ctx.defaultVaultLlmId) {
     chosenEntry = ctx.vaultLlms.find((v) => v.id === ctx.defaultVaultLlmId);
-  } else if (desiredProvider !== 'gemini') {
+  } else if (desiredProvider && desiredProvider !== 'gemini') {
     chosenEntry = ctx.vaultLlms.find((v) => v.provider === desiredProvider);
   }
 
-  if (!desiredProvider || desiredProvider === 'gemini' || !chosenEntry) {
+  // If no explicit provider or matching entry, prefer the first connected Vault LLM instead of Google Gemini
+  if (!chosenEntry && desiredProvider !== 'gemini' && ctx.vaultLlms.length > 0) {
+    chosenEntry = ctx.vaultLlms[0];
+    desiredProvider = chosenEntry.provider;
+    if (!desiredModel) {
+      desiredModel = chosenEntry.defaultModel;
+    }
+  }
+
+  if (desiredProvider === 'gemini' && !chosenEntry) {
     return {
       provider: 'gemini',
-      model: desiredProvider === 'gemini' ? desiredModel || 'gemini-4-hydrogen' : 'gemini-4-hydrogen',
+      model: desiredModel || 'gemini-4-hydrogen',
     };
+  }
+
+  if (!chosenEntry) {
+    throw new Error(
+      'No LLM provider configured. Connect an LLM provider (such as OpenRouter, OpenAI, Anthropic, or DeepSeek) in Vault.'
+    );
   }
 
   const apiKey = decryptVaultSecret(
@@ -528,22 +548,90 @@ async function processIncomingMessage(state: ActiveBridgeState, msg: TelegramMes
     const activeBot =
       state.context.agents.find((a) => a.id === (session?.activeAgentId || state.context.defaultAgentId)) ||
       null;
+    const activeProj = (state.context.projects || []).find((p) => p.id === session?.activeProjectId) || null;
     const handles = state.context.agents.map((a) => `• @${a.handle} — ${a.name} (${a.model})`).join('\n');
+    const projList = (state.context.projects || [])
+      .map((p) => `• ${p.name} (/project ${p.slug})`)
+      .join('\n');
     await sendTelegramMessage(
       state.botToken,
       chatId,
       [
         `Loom Remote Bridge connected (@${state.botUsername})`,
         `Active Bot: ${activeBot ? `${activeBot.name} (@${activeBot.handle})` : `Loom Agent (${state.context.defaultModel})`}`,
+        `Active Project: ${activeProj ? `${activeProj.name} (${activeProj.slug})` : 'General (No Project)'}`,
         '',
         'Commands:',
+        '/projects — List Project Workspaces',
+        '/project <slug|name|none> — Switch active project for this chat',
         '/agents — List configured Loom AI agents',
         '/use <handle|default> — Switch active bot for this chat',
         '/new — Clear conversation context for this chat',
         '/id — Show this Telegram Chat ID',
         '',
+        projList ? `Projects:\n${projList}\n` : '',
         handles ? `Custom Bots:\n${handles}` : 'Tip: Create custom AI bots in Loom > AI Agents.',
-      ].join('\n')
+      ]
+        .filter((line, idx, arr) => !(line === '' && arr[idx - 1] === ''))
+        .join('\n')
+    );
+    return;
+  }
+
+  if (/^\/projects(?:@[a-zA-Z0-9_]+)?(?:\s|$)/i.test(rawText)) {
+    const projects = state.context.projects || [];
+    if (projects.length === 0) {
+      await sendTelegramMessage(
+        state.botToken,
+        chatId,
+        'No Project Workspaces configured yet. Create projects in Loom > Agent Console > + Project.'
+      );
+      return;
+    }
+    const lines = projects.map((p) => {
+      const marker = p.id === session.activeProjectId ? ' [ACTIVE]' : '';
+      const desc = p.description ? ` — ${p.description}` : '';
+      return `• ${p.name} (${p.slug})${marker}${desc}`;
+    });
+    await sendTelegramMessage(
+      state.botToken,
+      chatId,
+      `Project Workspaces:\n\n${lines.join('\n')}\n\nSend /project <slug> to switch, or /project none for General.`
+    );
+    return;
+  }
+
+  const projectMatch = rawText.match(/^\/project(?:@[a-zA-Z0-9_]+)?\s+(.+)$/i);
+  if (projectMatch) {
+    const queryStr = projectMatch[1].trim().toLowerCase();
+    if (queryStr === 'none' || queryStr === 'general' || queryStr === 'clear' || queryStr === 'default') {
+      session.activeProjectId = undefined;
+      session.history = [];
+      await sendTelegramMessage(
+        state.botToken,
+        chatId,
+        'Switched to General (no active project) and started a fresh thread.'
+      );
+      return;
+    }
+    const projects = state.context.projects || [];
+    const found = projects.find(
+      (p) => p.slug.toLowerCase() === queryStr || p.name.toLowerCase() === queryStr
+    ) || projects.find((p) => p.name.toLowerCase().includes(queryStr) || p.slug.toLowerCase().includes(queryStr));
+    if (!found) {
+      await sendTelegramMessage(
+        state.botToken,
+        chatId,
+        `Project "${projectMatch[1].trim()}" not found. Send /projects to see available workspaces.`
+      );
+      return;
+    }
+    session.activeProjectId = found.id;
+    session.history = [];
+    await sendTelegramMessage(
+      state.botToken,
+      chatId,
+      `Switched active project to ${found.name} (${found.slug}).\nMemories & chats in this thread are now scoped to ${found.name}.`
     );
     return;
   }
@@ -645,6 +733,10 @@ async function processIncomingMessage(state: ActiveBridgeState, msg: TelegramMes
       session.activeAgentId = mentionedAgent.id;
     }
 
+    const activeProject = session.activeProjectId
+      ? (state.context.projects || []).find((p) => p.id === session.activeProjectId)
+      : undefined;
+
     const llmConfig = resolveSyncedLlmConfig(state, targetAgent);
     const computerFiles =
       targetAgent && targetAgent.computerEnabled ? targetAgent.computerFiles : [];
@@ -657,6 +749,7 @@ async function processIncomingMessage(state: ActiveBridgeState, msg: TelegramMes
       memories: state.context.memories,
       skills: state.context.skills,
       connectors: state.context.connectors,
+      projectContext: activeProject,
       agentProfile: targetAgent
         ? {
             id: targetAgent.id,
@@ -672,7 +765,7 @@ async function processIncomingMessage(state: ActiveBridgeState, msg: TelegramMes
       enableMemory: targetAgent ? targetAgent.memoryEnabled : true,
       enableSelfImprove: targetAgent ? targetAgent.selfImproveEnabled : true,
       enableWebConnector: targetAgent ? targetAgent.webEnabled : true,
-      driveFolderId: state.context.driveFolderId,
+      driveFolderId: activeProject?.driveFolderId || state.context.driveFolderId,
       googleWorkspaceConnections:
         !targetAgent || targetAgent.workspaceEnabled
           ? state.context.googleWorkspaceConnections
@@ -699,6 +792,8 @@ async function processIncomingMessage(state: ActiveBridgeState, msg: TelegramMes
       createdAt: new Date().toISOString(),
       run: {
         title: deriveSubjectTitle(rawText),
+        projectId: activeProject?.id,
+        threadId: `tg_${chatId}_${activeProject?.id || 'general'}`.slice(0, 128),
         agentId: targetAgent?.id,
         agentName: targetAgent ? `${targetAgent.name} (@${targetAgent.handle})` : undefined,
         prompt: rawText.slice(0, 10000),
@@ -720,13 +815,16 @@ async function processIncomingMessage(state: ActiveBridgeState, msg: TelegramMes
       senderLabel,
       prompt: rawText.slice(0, 140),
       responsePreview: result.response.slice(0, 160),
-      agentLabel,
+      agentLabel: activeProject ? `${agentLabel} · ${activeProject.name}` : agentLabel,
       status: 'completed',
       durationMs: Date.now() - startedAt,
       timestamp: new Date().toISOString(),
     });
 
-    const header = targetAgent ? `[${targetAgent.name} (@${targetAgent.handle})]\n` : '';
+    const headerParts: string[] = [];
+    if (activeProject) headerParts.push(`Project: ${activeProject.name}`);
+    if (targetAgent) headerParts.push(`${targetAgent.name} (@${targetAgent.handle})`);
+    const header = headerParts.length > 0 ? `[${headerParts.join(' · ')}]\n` : '';
     await sendTelegramMessage(state.botToken, chatId, `${header}${result.response}`);
   } catch (err) {
     const message = sanitizeTelegramError(err, state.botToken);

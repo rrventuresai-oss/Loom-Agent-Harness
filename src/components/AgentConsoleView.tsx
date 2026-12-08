@@ -7,15 +7,21 @@ import {
   Clock,
   Cpu,
   FileText,
+  FolderInput,
+  FolderKanban,
   FolderOpen,
+  FolderPlus,
   FolderUp,
-  History,
   Image as ImageIcon,
   Mail,
+  MessageSquarePlus,
   Paperclip,
   Pencil,
   Play,
+  Plus,
+  Search,
   Send,
+  Settings2,
   Trash2,
   X,
 } from 'lucide-react';
@@ -29,8 +35,10 @@ import {
   type DriveFileRecord,
   type LlmProviderOption,
   type MemoryItem,
+  PROJECT_COLOR_STYLES,
   type PendingDriveAction,
   type PendingWorkspaceAction,
+  type ProjectWorkspace,
   type SkillItem,
   type VaultEntry,
   deriveRunSubjectTitle,
@@ -64,11 +72,34 @@ export interface ConsoleMessage {
   pendingWorkspaceActions?: PendingWorkspaceAction[];
 }
 
+export interface ChatThreadGroup {
+  threadId: string;
+  title: string;
+  projectId: string | null;
+  runs: AgentRun[];
+  latestRun: AgentRun;
+  turnCount: number;
+  totalSteps: number;
+  totalDurationMs: number;
+}
+
 interface AgentConsoleViewProps {
   providerOptions: LlmProviderOption[];
   selectedOptionId: string;
   selectedModel: string;
   onSelectProviderOption: (optionId: string, model: string) => void;
+  projects: ProjectWorkspace[];
+  activeProjectId: string | null;
+  activeThreadId: string | null;
+  onSelectProject: (projectId: string | null) => void;
+  onOpenNewProject: () => void;
+  onOpenEditProject: (project: ProjectWorkspace) => void;
+  onStartNewThread: (projectId?: string | null) => void;
+  onLoadThread: (thread: ChatThreadGroup) => void;
+  onMoveThreadToProject: (thread: ChatThreadGroup, targetProjectId: string | null) => Promise<void>;
+  onBulkMoveUnassignedToProject: (targetProjectId: string) => Promise<number>;
+  onRenameThread: (thread: ChatThreadGroup, title: string) => Promise<void>;
+  onDeleteThread: (thread: ChatThreadGroup) => void;
   agents: AgentProfile[];
   selectedAgentId: string | null;
   onSelectAgent: (agentId: string | null) => void;
@@ -90,11 +121,8 @@ interface AgentConsoleViewProps {
     enableWebConnector: boolean;
   }) => Promise<void>;
   onReadDriveFile: (file: DriveFileRecord) => Promise<string>;
-  onClearConversation: () => void;
   onConfirmDriveAction: (action: PendingDriveAction) => void;
   onConfirmWorkspaceAction: (action: PendingWorkspaceAction) => void;
-  onRenameRun: (runId: string, title: string) => Promise<void>;
-  onDeleteRun: (runId: string) => void;
   onOpenVault: () => void;
 }
 
@@ -142,6 +170,18 @@ export function AgentConsoleView({
   selectedOptionId,
   selectedModel,
   onSelectProviderOption,
+  projects,
+  activeProjectId,
+  activeThreadId,
+  onSelectProject,
+  onOpenNewProject,
+  onOpenEditProject,
+  onStartNewThread,
+  onLoadThread,
+  onMoveThreadToProject,
+  onBulkMoveUnassignedToProject,
+  onRenameThread,
+  onDeleteThread,
   agents,
   selectedAgentId,
   onSelectAgent,
@@ -157,11 +197,8 @@ export function AgentConsoleView({
   messages,
   onRunAgent,
   onReadDriveFile,
-  onClearConversation,
   onConfirmDriveAction,
   onConfirmWorkspaceAction,
-  onRenameRun,
-  onDeleteRun,
   onOpenVault,
 }: AgentConsoleViewProps) {
   const [prompt, setPrompt] = useState('');
@@ -177,21 +214,103 @@ export function AgentConsoleView({
   const [enableSelfImprove, setEnableSelfImprove] = useState(true);
   const [enableWebConnector, setEnableWebConnector] = useState(true);
   const [expandedTraces, setExpandedTraces] = useState<Record<string, boolean>>({});
-  const [selectedHistoryRunId, setSelectedHistoryRunId] = useState<string | null>(null);
-  const [editingRunId, setEditingRunId] = useState<string | null>(null);
+  const [showBriefPreview, setShowBriefPreview] = useState(false);
+  const [chatSearch, setChatSearch] = useState('');
+  const [collapsedFolders, setCollapsedFolders] = useState<Record<string, boolean>>({});
+  const [editingThreadId, setEditingThreadId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState('');
   const [savingRename, setSavingRename] = useState(false);
+  const [movingThreadId, setMovingThreadId] = useState<string | null>(null);
+  const [savingMove, setSavingMove] = useState(false);
+  const [bulkMoveOpen, setBulkMoveOpen] = useState(false);
+  const [bulkTargetProjectId, setBulkTargetProjectId] = useState('');
+  const [savingBulkMove, setSavingBulkMove] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const projectMap = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
+
+  const activeProject = useMemo(
+    () => (activeProjectId ? projectMap.get(activeProjectId) || null : null),
+    [projectMap, activeProjectId]
+  );
 
   const activeAgent = useMemo(
     () => (selectedAgentId ? agents.find((a) => a.id === selectedAgentId) || null : null),
     [agents, selectedAgentId]
   );
 
-  const selectedHistoryRun = useMemo(
-    () => (selectedHistoryRunId ? runs.find((r) => r.id === selectedHistoryRunId) || null : null),
-    [runs, selectedHistoryRunId]
-  );
+  // Group individual AgentRun turn documents into multi-turn ChatThreadGroups
+  const threadGroups = useMemo<ChatThreadGroup[]>(() => {
+    const map = new Map<string, AgentRun[]>();
+    const order: string[] = [];
+    for (const run of runs) {
+      const key = run.threadId?.trim() || run.id;
+      if (!map.has(key)) {
+        map.set(key, []);
+        order.push(key);
+      }
+      map.get(key)!.push(run);
+    }
+
+    return order.map((threadId) => {
+      const descRuns = map.get(threadId)!;
+      const latestRun = descRuns[0];
+      const chronologicalRuns = [...descRuns].reverse();
+      const rawProjectId = latestRun.projectId?.trim() || null;
+      const validProjectId = rawProjectId && projectMap.has(rawProjectId) ? rawProjectId : null;
+      const title =
+        latestRun.title?.trim() ||
+        deriveRunSubjectTitle(chronologicalRuns[0]?.prompt || latestRun.prompt);
+      const totalSteps = chronologicalRuns.reduce((sum, r) => sum + (r.steps?.length || 0), 0);
+      const totalDurationMs = chronologicalRuns.reduce((sum, r) => sum + (r.durationMs || 0), 0);
+
+      return {
+        threadId,
+        title,
+        projectId: validProjectId,
+        runs: chronologicalRuns,
+        latestRun,
+        turnCount: chronologicalRuns.length,
+        totalSteps,
+        totalDurationMs,
+      };
+    });
+  }, [runs, projectMap]);
+
+  const filteredThreads = useMemo(() => {
+    const q = chatSearch.trim().toLowerCase();
+    if (!q) return threadGroups;
+    return threadGroups.filter((t) => {
+      const projName = t.projectId ? projectMap.get(t.projectId)?.name.toLowerCase() || '' : 'general unassigned';
+      return (
+        t.title.toLowerCase().includes(q) ||
+        projName.includes(q) ||
+        t.runs.some((r) => r.prompt.toLowerCase().includes(q))
+      );
+    });
+  }, [threadGroups, chatSearch, projectMap]);
+
+  const threadsByFolder = useMemo(() => {
+    const map = new Map<string, ChatThreadGroup[]>();
+    for (const p of projects) {
+      map.set(p.id, []);
+    }
+    map.set('__unassigned__', []);
+    for (const t of filteredThreads) {
+      const bucket = t.projectId && map.has(t.projectId) ? t.projectId : '__unassigned__';
+      map.get(bucket)!.push(t);
+    }
+    return map;
+  }, [projects, filteredThreads]);
+
+  const scopedMemoryStats = useMemo(() => {
+    const globalCount = memories.filter((m) => !m.projectId || !projectMap.has(m.projectId)).length;
+    if (!activeProject) {
+      return { activeCount: memories.length, projectCount: 0, globalCount };
+    }
+    const projectCount = memories.filter((m) => m.projectId === activeProject.id).length;
+    return { activeCount: projectCount + globalCount, projectCount, globalCount };
+  }, [memories, activeProject, projectMap]);
 
   // Sync console toggles when switching custom AI agent
   useEffect(() => {
@@ -201,16 +320,20 @@ export function AgentConsoleView({
     setEnableWebConnector(activeAgent.webEnabled);
   }, [activeAgent]);
 
+  // Collapse brief popover when switching projects
+  useEffect(() => {
+    setShowBriefPreview(false);
+  }, [activeProjectId]);
+
   // Smoothly keep chat scroll pane at latest message when live thread grows
   useEffect(() => {
-    if (selectedHistoryRunId) return;
     if (messages.length > 0 || running) {
       messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
     }
-  }, [messages.length, running, selectedHistoryRunId]);
+  }, [messages.length, running]);
 
   const activeOption =
-    providerOptions.find((o) => o.id === selectedOptionId) || providerOptions[0];
+    providerOptions.find((o) => o.id === selectedOptionId) || null;
   const activeSkillsCount = skills.filter((s) => s.enabled).length;
   const activeToolConnectors = vaultEntries.filter(
     (v) => v.category === 'tool' && v.provider !== 'google_workspace'
@@ -320,25 +443,76 @@ export function AgentConsoleView({
     setAttachments((prev) => prev.filter((a) => a.id !== id));
   }
 
-  function startRenameRun(run: AgentRun) {
-    setEditingRunId(run.id);
-    setEditingTitle(run.title || deriveRunSubjectTitle(run.prompt));
+  function startRenameThread(thread: ChatThreadGroup) {
+    setEditingThreadId(thread.threadId);
+    setEditingTitle(thread.title);
+    setMovingThreadId(null);
     setError(null);
   }
 
-  async function commitRenameRun(runId: string) {
+  async function commitRenameThread(thread: ChatThreadGroup) {
     const trimmed = editingTitle.trim();
     if (!trimmed || savingRename) return;
     setSavingRename(true);
     setError(null);
     try {
-      await onRenameRun(runId, trimmed);
-      setEditingRunId(null);
+      await onRenameThread(thread, trimmed);
+      setEditingThreadId(null);
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to rename run.');
+      setError(err instanceof Error ? err.message : 'Failed to rename chat.');
     } finally {
       setSavingRename(false);
     }
+  }
+
+  async function handleMoveThread(thread: ChatThreadGroup, targetProjectId: string | null) {
+    if (savingMove) return;
+    setSavingMove(true);
+    setError(null);
+    try {
+      await onMoveThreadToProject(thread, targetProjectId);
+      setMovingThreadId(null);
+      if (targetProjectId) {
+        setCollapsedFolders((prev) => ({ ...prev, [targetProjectId]: false }));
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to move chat to project.');
+    } finally {
+      setSavingMove(false);
+    }
+  }
+
+  function openBulkMovePicker() {
+    if (bulkMoveOpen) {
+      setBulkMoveOpen(false);
+      return;
+    }
+    const defaultTarget =
+      (activeProjectId && projectMap.has(activeProjectId) ? activeProjectId : '') ||
+      projects[0]?.id ||
+      '';
+    setBulkTargetProjectId(defaultTarget);
+    setBulkMoveOpen(true);
+    setCollapsedFolders((prev) => ({ ...prev, __unassigned__: false }));
+  }
+
+  async function handleBulkMoveUnassigned() {
+    if (!bulkTargetProjectId || savingBulkMove) return;
+    setSavingBulkMove(true);
+    setError(null);
+    try {
+      await onBulkMoveUnassignedToProject(bulkTargetProjectId);
+      setBulkMoveOpen(false);
+      setCollapsedFolders((prev) => ({ ...prev, [bulkTargetProjectId]: false }));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to bulk-assign chats to project.');
+    } finally {
+      setSavingBulkMove(false);
+    }
+  }
+
+  function toggleFolder(folderKey: string) {
+    setCollapsedFolders((prev) => ({ ...prev, [folderKey]: !prev[folderKey] }));
   }
 
   async function handleSubmit(e?: React.FormEvent) {
@@ -350,7 +524,6 @@ export function AgentConsoleView({
     setPrompt('');
     setAttachments([]);
     setDrivePickerOpen(false);
-    setSelectedHistoryRunId(null);
     try {
       await onRunAgent({
         prompt: trimmed,
@@ -375,6 +548,56 @@ export function AgentConsoleView({
         {/* Toolbar (Pinned) */}
         <div className="shrink-0 px-5 py-3 border-b border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2.5">
+            {/* Active Project Workspace Selector */}
+            <div className="flex items-center gap-1.5">
+              <div className="relative flex items-center">
+                {activeProject && (
+                  <span
+                    className={`w-2 h-2 rounded-full absolute left-2.5 pointer-events-none ${
+                      PROJECT_COLOR_STYLES[activeProject.color || 'blue'].dot
+                    }`}
+                  />
+                )}
+                <select
+                  aria-label="Select project workspace"
+                  value={activeProjectId || ''}
+                  onChange={(e) => onSelectProject(e.target.value || null)}
+                  className={`h-9 ${
+                    activeProject ? 'pl-6 pr-3' : 'px-3'
+                  } text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500`}
+                >
+                  <option value="">General (No Project)</option>
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      Project: {p.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              {activeProject && (
+                <button
+                  type="button"
+                  onClick={() => onOpenEditProject(activeProject)}
+                  className="h-9 px-2 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-100 dark:hover:bg-slate-800"
+                  title={`Edit ${activeProject.name} settings & brief`}
+                  aria-label={`Edit project ${activeProject.name}`}
+                >
+                  <Settings2 className="w-3.5 h-3.5" />
+                </button>
+              )}
+
+              <button
+                type="button"
+                onClick={onOpenNewProject}
+                className="h-9 px-2.5 inline-flex items-center gap-1 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                title="Create a new project workspace"
+              >
+                <FolderPlus className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">Project</span>
+              </button>
+            </div>
+
             {/* Active Bot / Agent Selector */}
             <div className="flex items-center gap-1.5">
               <select
@@ -407,11 +630,20 @@ export function AgentConsoleView({
                   aria-label="Select LLM provider"
                   value={selectedOptionId}
                   onChange={(e) => {
+                    if (!e.target.value) {
+                      onSelectProviderOption('', '');
+                      return;
+                    }
                     const opt = providerOptions.find((o) => o.id === e.target.value);
                     if (opt) onSelectProviderOption(opt.id, opt.model);
                   }}
-                  className="h-9 px-3 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                  className={`h-9 px-3 text-xs font-medium rounded-lg border bg-slate-50 dark:bg-slate-950 focus:outline-none focus:ring-2 focus:ring-blue-500 ${
+                    selectedOptionId
+                      ? 'border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100'
+                      : 'border-amber-300 dark:border-amber-700 text-amber-800 dark:text-amber-300'
+                  }`}
                 >
+                  <option value="">Select LLM provider...</option>
                   {providerOptions.map((opt) => (
                     <option key={opt.id} value={opt.id}>
                       {opt.label}
@@ -419,29 +651,30 @@ export function AgentConsoleView({
                   ))}
                 </select>
 
-                {activeOption && activeOption.models.length > 0 ? (
-                  <select
-                    aria-label="Select model"
-                    value={selectedModel}
-                    onChange={(e) => onSelectProviderOption(activeOption.id, e.target.value)}
-                    className="h-9 px-3 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                  >
-                    {activeOption.models.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
-                ) : (
-                  <input
-                    type="text"
-                    aria-label="Model identifier"
-                    value={selectedModel}
-                    onChange={(e) => onSelectProviderOption(selectedOptionId, e.target.value)}
-                    placeholder="Model name"
-                    className="h-9 w-44 px-3 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200"
-                  />
-                )}
+                {activeOption &&
+                  (activeOption.models.length > 0 ? (
+                    <select
+                      aria-label="Select model"
+                      value={selectedModel}
+                      onChange={(e) => onSelectProviderOption(activeOption.id, e.target.value)}
+                      className="h-9 px-3 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                    >
+                      {activeOption.models.map((m) => (
+                        <option key={m} value={m}>
+                          {m}
+                        </option>
+                      ))}
+                    </select>
+                  ) : (
+                    <input
+                      type="text"
+                      aria-label="Model identifier"
+                      value={selectedModel}
+                      onChange={(e) => onSelectProviderOption(selectedOptionId, e.target.value)}
+                      placeholder="Model name"
+                      className="h-9 w-44 px-3 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200"
+                    />
+                  ))}
               </>
             )}
 
@@ -462,7 +695,7 @@ export function AgentConsoleView({
                 onChange={(e) => setEnableMemory(e.target.checked)}
                 className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
               />
-              <span>Memory ({memories.length})</span>
+              <span>Memory ({scopedMemoryStats.activeCount})</span>
             </label>
 
             <label className="inline-flex items-center gap-1.5 cursor-pointer select-none whitespace-nowrap">
@@ -488,181 +721,211 @@ export function AgentConsoleView({
             {messages.length > 0 && (
               <button
                 type="button"
-                onClick={onClearConversation}
-                className="text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 whitespace-nowrap"
+                onClick={() => onStartNewThread(activeProjectId)}
+                className="inline-flex items-center gap-1 text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-slate-100 font-medium whitespace-nowrap"
               >
-                New thread
+                <MessageSquarePlus className="w-3.5 h-3.5" />
+                <span>New Chat</span>
               </button>
             )}
           </div>
         </div>
 
         {/* Context Summary Strip (Pinned) */}
-        <div className="shrink-0 px-5 py-2 border-b border-slate-100 dark:border-slate-800/80 bg-slate-50/70 dark:bg-slate-950/50 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-slate-500 dark:text-slate-400">
-          {activeAgent ? (
-            <>
-              <span className="inline-flex items-center gap-1 font-medium text-indigo-700 dark:text-indigo-300">
-                <Bot className="w-3.5 h-3.5" />
-                <span>
-                  {activeAgent.name} (@{activeAgent.handle})
-                </span>
+        <div className="shrink-0 px-5 py-2 border-b border-slate-100 dark:border-slate-800/80 bg-slate-50/70 dark:bg-slate-950/50 space-y-2">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+            <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+              {activeProject && (
+                <>
+                  <span
+                    className={`inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-medium rounded border ${
+                      PROJECT_COLOR_STYLES[activeProject.color || 'blue'].badge
+                    }`}
+                  >
+                    <span
+                      className={`w-1.5 h-1.5 rounded-full ${
+                        PROJECT_COLOR_STYLES[activeProject.color || 'blue'].dot
+                      }`}
+                    />
+                    {activeProject.name}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                </>
+              )}
+              {activeAgent ? (
+                <>
+                  <span className="inline-flex items-center gap-1 font-medium text-indigo-700 dark:text-indigo-300">
+                    <Bot className="w-3.5 h-3.5" />
+                    <span>
+                      {activeAgent.name} (@{activeAgent.handle})
+                    </span>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono text-slate-700 dark:text-slate-300">
+                    {activeAgent.provider}/{activeAgent.model}
+                  </span>
+                  <span aria-hidden="true">·</span>
+                  <span className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-300">
+                    <Cpu className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
+                    <span>
+                      {activeAgent.computerEnabled
+                        ? `Computer /home/${activeAgent.handle} ready`
+                        : 'Computer disabled'}
+                    </span>
+                  </span>
+                  <span aria-hidden="true">·</span>
+                </>
+              ) : !activeOption ? (
+                <>
+                  <span className="font-medium text-amber-700 dark:text-amber-400">
+                    No default LLM selected
+                  </span>
+                  <button
+                    type="button"
+                    onClick={onOpenVault}
+                    className="text-blue-600 dark:text-blue-400 font-medium hover:underline"
+                  >
+                    Connect LLM in Vault
+                  </button>
+                  <span aria-hidden="true">·</span>
+                </>
+              ) : (
+                !activeProject && <span>Active context:</span>
+              )}
+              <span className="tabular-nums text-slate-700 dark:text-slate-300">
+                {activeProject
+                  ? `${scopedMemoryStats.projectCount} project + ${scopedMemoryStats.globalCount} global memories`
+                  : `${memories.length} memories`}
               </span>
               <span aria-hidden="true">·</span>
-              <span className="font-mono text-slate-700 dark:text-slate-300">
-                {activeAgent.provider}/{activeAgent.model}
-              </span>
+              <span className="tabular-nums text-slate-700 dark:text-slate-300">{activeSkillsCount} skills</span>
               <span aria-hidden="true">·</span>
-              <span className="inline-flex items-center gap-1 text-slate-700 dark:text-slate-300">
-                <Cpu className="w-3 h-3 text-emerald-600 dark:text-emerald-400" />
-                <span>
-                  {activeAgent.computerEnabled
-                    ? `Computer /home/${activeAgent.handle} ready`
-                    : 'Computer disabled'}
-                </span>
-              </span>
+              <span className="tabular-nums text-slate-700 dark:text-slate-300">{activeToolConnectors} connectors</span>
               <span aria-hidden="true">·</span>
-            </>
-          ) : (
-            <span>Active context:</span>
+              <span className="tabular-nums text-slate-700 dark:text-slate-300">
+                {workspaceAccountsCount > 0
+                  ? `${workspaceAccountsCount} Google Workspace${workspaceAccountsCount === 1 ? '' : 's'} active`
+                  : 'Firestore storage'}
+              </span>
+            </div>
+
+            {activeProject && activeProject.instructions && (
+              <button
+                type="button"
+                onClick={() => setShowBriefPreview((v) => !v)}
+                className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline whitespace-nowrap"
+              >
+                {showBriefPreview ? 'Hide Project Brief' : 'Project Brief Active'}
+              </button>
+            )}
+          </div>
+
+          {activeProject && showBriefPreview && activeProject.instructions && (
+            <div className="p-2.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-xs text-slate-600 dark:text-slate-300 flex items-start justify-between gap-3">
+              <p className="whitespace-pre-wrap leading-relaxed line-clamp-4 flex-1">
+                {activeProject.instructions}
+              </p>
+              <button
+                type="button"
+                onClick={() => onOpenEditProject(activeProject)}
+                className="text-[11px] font-medium text-blue-600 dark:text-blue-400 hover:underline shrink-0"
+              >
+                Edit Brief
+              </button>
+            </div>
           )}
-          <span className="tabular-nums text-slate-700 dark:text-slate-300">{memories.length} memories</span>
-          <span aria-hidden="true">·</span>
-          <span className="tabular-nums text-slate-700 dark:text-slate-300">{activeSkillsCount} skills</span>
-          <span aria-hidden="true">·</span>
-          <span className="tabular-nums text-slate-700 dark:text-slate-300">{activeToolConnectors} connectors</span>
-          <span aria-hidden="true">·</span>
-          <span className="text-slate-700 dark:text-slate-300">
-            {enableWebConnector ? 'Web/HTTP ready' : 'Web/HTTP paused'}
-          </span>
-          <span aria-hidden="true">·</span>
-          <span className="tabular-nums text-slate-700 dark:text-slate-300">
-            {workspaceAccountsCount > 0
-              ? `${workspaceAccountsCount} Google Workspace${workspaceAccountsCount === 1 ? '' : 's'} active`
-              : 'Firestore storage'}
-          </span>
         </div>
 
-        {/* Dedicated Independent Scroll Base for Chat Conversation / Saved Trace */}
+        {/* Dedicated Independent Scroll Base for Chat Conversation */}
         <div
           ref={chatScrollRef}
           className="flex-1 min-h-0 overflow-y-auto overscroll-contain p-5 space-y-6"
         >
-          {selectedHistoryRun ? (
-            <div className="space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 dark:border-slate-800 pb-3">
-                <div className="space-y-1 flex-1 min-w-0">
-                  {editingRunId === selectedHistoryRun.id ? (
-                    <div className="flex items-center gap-1.5">
-                      <input
-                        type="text"
-                        value={editingTitle}
-                        maxLength={140}
-                        autoFocus
-                        onChange={(e) => setEditingTitle(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            void commitRenameRun(selectedHistoryRun.id);
-                          } else if (e.key === 'Escape') {
-                            setEditingRunId(null);
-                          }
-                        }}
-                        className="h-8 flex-1 max-w-md px-2.5 text-sm font-medium rounded-lg border border-blue-400 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                      />
-                      <button
-                        type="button"
-                        disabled={savingRename || !editingTitle.trim()}
-                        onClick={() => void commitRenameRun(selectedHistoryRun.id)}
-                        className="p-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
-                        aria-label="Save run name"
-                      >
-                        <Check className="w-3.5 h-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setEditingRunId(null)}
-                        className="p-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500"
-                        aria-label="Cancel rename"
-                      >
-                        <X className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  ) : (
-                    <div className="flex items-center gap-2 min-w-0">
-                      <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
-                        {selectedHistoryRun.title || deriveRunSubjectTitle(selectedHistoryRun.prompt)}
-                      </h3>
-                      <button
-                        type="button"
-                        onClick={() => startRenameRun(selectedHistoryRun)}
-                        className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0"
-                        title="Rename run"
-                        aria-label="Rename saved run"
-                      >
-                        <Pencil className="w-3.5 h-3.5" />
-                      </button>
-                    </div>
-                  )}
-                  <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-                    {selectedHistoryRun.agentName ? `${selectedHistoryRun.agentName} · ` : ''}
-                    {selectedHistoryRun.provider} / {selectedHistoryRun.model} ·{' '}
-                    <span className="tabular-nums">{selectedHistoryRun.durationMs} ms</span>
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => setSelectedHistoryRunId(null)}
-                  className="px-3 py-1.5 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 shrink-0"
-                >
-                  Back to Live Console
-                </button>
-              </div>
-
-              <div className="space-y-1">
-                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Original Prompt</p>
-                <p className="text-sm text-slate-900 dark:text-slate-100 whitespace-pre-wrap">
-                  {selectedHistoryRun.prompt}
-                </p>
-              </div>
-
-              {selectedHistoryRun.steps.length > 0 && (
-                <div className="border border-slate-200 dark:border-slate-800 rounded-lg divide-y divide-slate-200 dark:divide-slate-800">
-                  {selectedHistoryRun.steps.map((step) => (
-                    <div key={step.index} className="px-3.5 py-2.5 text-xs space-y-1">
-                      <div className="flex items-center justify-between text-slate-500 dark:text-slate-400">
-                        <span className="font-mono font-medium text-slate-700 dark:text-slate-300">
-                          {step.index}. {step.toolName || step.kind}
-                        </span>
-                        <span className="font-mono tabular-nums">{step.durationMs} ms</span>
-                      </div>
-                      <p className="text-slate-600 dark:text-slate-300 break-words">{step.summary}</p>
-                    </div>
-                  ))}
-                </div>
-              )}
-
-              <div className="space-y-1 pt-2">
-                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">Response</p>
-                <div className="loom-markdown text-sm text-slate-800 dark:text-slate-200">
-                  <ReactMarkdown>{selectedHistoryRun.response}</ReactMarkdown>
-                </div>
-              </div>
-            </div>
-          ) : messages.length === 0 ? (
+          {messages.length === 0 ? (
             <div className="py-6 max-w-2xl mx-auto space-y-5">
               <div className="space-y-2">
-                <h2 className="font-display text-xl font-semibold text-slate-900 dark:text-slate-100">
-                  {activeAgent
-                    ? `${activeAgent.name} (@${activeAgent.handle})`
-                    : 'Autonomous Agent Workspace'}
-                </h2>
-                <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
-                  {activeAgent
-                    ? activeAgent.description ||
-                      `${activeAgent.role}. Has direct access to its own sandboxed computer (/home/${activeAgent.handle}), live web search, and workspace tools.`
-                    : 'Give Loom a multi-step objective, attach documents to inspect or update, or invoke a custom bot with @pulse / @handle in your message.'}
-                </p>
+                {activeProject ? (
+                  <>
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        <span
+                          className={`w-3 h-3 rounded-full ${
+                            PROJECT_COLOR_STYLES[activeProject.color || 'blue'].dot
+                          }`}
+                        />
+                        <h2 className="font-display text-xl font-semibold text-slate-900 dark:text-slate-100">
+                          {activeProject.name}
+                        </h2>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onOpenEditProject(activeProject)}
+                        className="text-xs font-medium text-slate-500 hover:text-slate-900 dark:hover:text-slate-100 inline-flex items-center gap-1"
+                      >
+                        <Settings2 className="w-3.5 h-3.5" />
+                        <span>Edit Project</span>
+                      </button>
+                    </div>
+                    <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                      {activeProject.description ||
+                        `Chats and agent-learned memories started here stay grouped under ${activeProject.name} and isolated from other projects.`}
+                    </p>
+                    {activeProject.instructions ? (
+                      <div className="p-3 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/60 space-y-1">
+                        <p className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
+                          Standing Project Brief (auto-injected)
+                        </p>
+                        <p className="text-xs text-slate-700 dark:text-slate-300 whitespace-pre-wrap line-clamp-4">
+                          {activeProject.instructions}
+                        </p>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => onOpenEditProject(activeProject)}
+                        className="text-xs font-medium text-blue-600 dark:text-blue-400 hover:underline"
+                      >
+                        + Add a standing project brief (brand voice, URLs, goals)
+                      </button>
+                    )}
+                  </>
+                ) : (
+                  <>
+                    <h2 className="font-display text-xl font-semibold text-slate-900 dark:text-slate-100">
+                      {activeAgent
+                        ? `${activeAgent.name} (@${activeAgent.handle})`
+                        : 'Autonomous Agent Workspace'}
+                    </h2>
+                    <p className="text-sm text-slate-600 dark:text-slate-400 leading-relaxed">
+                      {activeAgent
+                        ? activeAgent.description ||
+                          `${activeAgent.role}. Has direct access to its own sandboxed computer (/home/${activeAgent.handle}), live web search, and workspace tools.`
+                        : 'Give Loom a multi-step objective, attach documents to inspect or update, or select a Project Workspace above to keep chats and memories neatly organized.'}
+                    </p>
+                  </>
+                )}
               </div>
+
+              {projects.length === 0 && (
+                <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 flex flex-wrap items-center justify-between gap-3">
+                  <div className="space-y-0.5">
+                    <p className="text-xs font-semibold text-slate-900 dark:text-slate-100">
+                      Organize chats into Project Workspaces
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400">
+                      Create dedicated folders (e.g., Client Alpha, Marketing Ops) with isolated memories and project briefs.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={onOpenNewProject}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-slate-900 text-white dark:bg-slate-100 dark:text-slate-950 hover:bg-slate-800 dark:hover:bg-white shrink-0"
+                  >
+                    <FolderPlus className="w-3.5 h-3.5" />
+                    <span>Create Project</span>
+                  </button>
+                </div>
+              )}
 
               {agents.length > 0 && !activeAgent && (
                 <div className="flex flex-wrap items-center gap-2">
@@ -911,8 +1174,17 @@ export function AgentConsoleView({
           )}
 
           {error && (
-            <div className="p-3.5 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 text-xs text-red-700 dark:text-red-300">
-              {error}
+            <div className="p-3.5 rounded-lg border border-red-200 dark:border-red-900 bg-red-50 dark:bg-red-950/50 text-xs text-red-700 dark:text-red-300 flex flex-wrap items-center justify-between gap-2">
+              <span>{error}</span>
+              {/refresh the page|failed to fetch|session expired|reach the loom server/i.test(error) && (
+                <button
+                  type="button"
+                  onClick={() => window.location.reload()}
+                  className="px-2.5 py-1 rounded-md bg-red-600 text-white hover:bg-red-700 font-medium whitespace-nowrap"
+                >
+                  Refresh Page
+                </button>
+              )}
             </div>
           )}
 
@@ -1102,9 +1374,11 @@ export function AgentConsoleView({
               placeholder={
                 isDragging
                   ? 'Drop document(s) here to attach...'
-                  : activeAgent
-                    ? `Message @${activeAgent.handle} (${activeAgent.name}) or attach documents...`
-                    : 'Ask Loom, attach documents, or start with @pulse / @handle to summon an AI bot...'
+                  : activeProject
+                    ? `Message inside ${activeProject.name}${activeAgent ? ` with @${activeAgent.handle}` : ''} or attach documents...`
+                    : activeAgent
+                      ? `Message @${activeAgent.handle} (${activeAgent.name}) or attach documents...`
+                      : 'Ask Loom, attach documents, or start with @pulse / @handle to summon an AI bot...'
               }
               className="flex-1 resize-none rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2.5 text-sm text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
@@ -1120,123 +1394,548 @@ export function AgentConsoleView({
         </form>
       </div>
 
-      {/* Right Column: Recent Execution History (Own Scroll Base + Auto-Named & Editable Titles) */}
-      <div className="xl:col-span-4 flex flex-col min-h-0 max-h-[420px] xl:max-h-none xl:h-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
-        <div className="shrink-0 px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
-          <div className="flex items-center gap-2">
-            <History className="w-4 h-4 text-slate-500" />
-            <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-              Recent Runs
-            </h3>
+      {/* Right Column: Projects & Chats Organizer (Collapsible Project Folders + Multi-Turn Threads) */}
+      <div className="xl:col-span-4 flex flex-col min-h-0 max-h-[520px] xl:max-h-none xl:h-full bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-xl overflow-hidden">
+        {/* Header */}
+        <div className="shrink-0 px-4 py-3 border-b border-slate-200 dark:border-slate-800 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0">
+              <FolderKanban className="w-4 h-4 text-slate-500 shrink-0" />
+              <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100 truncate">
+                Projects &amp; Chats
+              </h3>
+              <span className="text-xs font-mono tabular-nums text-slate-400">
+                {threadGroups.length}
+              </span>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenNewProject}
+              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>New Project</span>
+            </button>
           </div>
-          <span className="text-xs font-mono tabular-nums text-slate-500">{runs.length}</span>
+
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={chatSearch}
+              onChange={(e) => setChatSearch(e.target.value)}
+              placeholder="Search projects or chats..."
+              className="w-full h-8 pl-8 pr-7 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-blue-500"
+            />
+            {chatSearch && (
+              <button
+                type="button"
+                onClick={() => setChatSearch('')}
+                className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 absolute right-1.5 top-1/2 -translate-y-1/2"
+                aria-label="Clear search"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            )}
+          </div>
         </div>
 
+        {/* Scrollable Folder Tree */}
         <div className="flex-1 min-h-0 overflow-y-auto overscroll-contain divide-y divide-slate-200 dark:divide-slate-800">
-          {runs.length === 0 ? (
-            <div className="p-6 text-center space-y-1.5">
-              <p className="text-sm font-medium text-slate-700 dark:text-slate-300">
-                No agent runs yet
-              </p>
-              <p className="text-xs text-slate-500 dark:text-slate-400">
-                Completed runs are automatically titled from your subject and persisted in Firebase.
-              </p>
-            </div>
-          ) : (
-            runs.map((run) => {
-              const selected = selectedHistoryRun?.id === run.id;
-              const isEditing = editingRunId === run.id;
-              const displayTitle = run.title || deriveRunSubjectTitle(run.prompt);
+          {projects.map((proj) => {
+            const folderThreads = threadsByFolder.get(proj.id) || [];
+            const isSearching = Boolean(chatSearch.trim());
+            const matchesProjectName =
+              isSearching && proj.name.toLowerCase().includes(chatSearch.trim().toLowerCase());
+            if (isSearching && folderThreads.length === 0 && !matchesProjectName) {
+              return null;
+            }
+            const isCollapsed = !isSearching && Boolean(collapsedFolders[proj.id]);
+            const style = PROJECT_COLOR_STYLES[proj.color || 'blue'];
+            const isActiveProject = activeProjectId === proj.id;
 
-              return (
+            return (
+              <div key={proj.id} className="bg-white dark:bg-slate-900">
+                {/* Project Folder Header */}
                 <div
-                  key={run.id}
-                  className={`px-4 py-3.5 transition-colors ${
-                    selected
-                      ? 'bg-slate-100 dark:bg-slate-800/80'
-                      : 'hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                  className={`px-3.5 py-2.5 flex items-center justify-between gap-2 transition-colors ${
+                    isActiveProject
+                      ? 'bg-slate-100/90 dark:bg-slate-800/70'
+                      : 'bg-slate-50/70 dark:bg-slate-950/40 hover:bg-slate-100/60 dark:hover:bg-slate-800/40'
                   }`}
                 >
-                  {isEditing ? (
-                    <div className="flex items-center gap-1.5">
-                      <input
-                        type="text"
-                        value={editingTitle}
-                        maxLength={140}
-                        autoFocus
-                        onChange={(e) => setEditingTitle(e.target.value)}
-                        onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            void commitRenameRun(run.id);
-                          } else if (e.key === 'Escape') {
-                            setEditingRunId(null);
-                          }
-                        }}
-                        className="h-8 flex-1 min-w-0 px-2.5 text-xs font-medium rounded border border-blue-400 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
-                      />
+                  <button
+                    type="button"
+                    onClick={() => toggleFolder(proj.id)}
+                    className="flex items-center gap-2 min-w-0 flex-1 text-left"
+                  >
+                    {isCollapsed ? (
+                      <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    )}
+                    <span className={`w-2.5 h-2.5 rounded-full shrink-0 ${style.dot}`} />
+                    <span className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
+                      {proj.name}
+                    </span>
+                    <span className="text-[11px] font-mono tabular-nums text-slate-400 shrink-0">
+                      {folderThreads.length}
+                    </span>
+                  </button>
+
+                  <div className="flex items-center gap-0.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCollapsedFolders((prev) => ({ ...prev, [proj.id]: false }));
+                        onStartNewThread(proj.id);
+                      }}
+                      className="p-1 rounded text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-white dark:hover:bg-slate-800"
+                      title={`New chat in ${proj.name}`}
+                      aria-label={`Start new chat in ${proj.name}`}
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenEditProject(proj)}
+                      className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 hover:bg-white dark:hover:bg-slate-800"
+                      title={`Edit ${proj.name} settings & brief`}
+                      aria-label={`Edit ${proj.name}`}
+                    >
+                      <Settings2 className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Folder Threads */}
+                {!isCollapsed && (
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                    {folderThreads.length === 0 ? (
+                      <div className="px-5 py-3 flex items-center justify-between gap-2 text-xs text-slate-400 dark:text-slate-500">
+                        <span>No chats yet</span>
+                        <button
+                          type="button"
+                          onClick={() => onStartNewThread(proj.id)}
+                          className="text-blue-600 dark:text-blue-400 font-medium hover:underline"
+                        >
+                          Start chat
+                        </button>
+                      </div>
+                    ) : (
+                      folderThreads.map((thread) => {
+                        const isSelected = activeThreadId === thread.threadId;
+                        const isEditing = editingThreadId === thread.threadId;
+                        const isMoving = movingThreadId === thread.threadId;
+
+                        return (
+                          <div
+                            key={thread.threadId}
+                            className={`pl-5 pr-3.5 py-2.5 border-l-2 transition-colors ${
+                              isSelected
+                                ? `${style.border} bg-slate-100/80 dark:bg-slate-800/80`
+                                : 'border-l-transparent hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                            }`}
+                          >
+                            {isEditing ? (
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  type="text"
+                                  value={editingTitle}
+                                  maxLength={140}
+                                  autoFocus
+                                  onChange={(e) => setEditingTitle(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      void commitRenameThread(thread);
+                                    } else if (e.key === 'Escape') {
+                                      setEditingThreadId(null);
+                                    }
+                                  }}
+                                  className="h-7 flex-1 min-w-0 px-2 text-xs font-medium rounded border border-blue-400 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={savingRename || !editingTitle.trim()}
+                                  onClick={() => void commitRenameThread(thread)}
+                                  className="p-1 rounded bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
+                                  aria-label="Save chat title"
+                                >
+                                  <Check className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingThreadId(null)}
+                                  className="p-1 rounded border border-slate-200 dark:border-slate-700 text-slate-500"
+                                  aria-label="Cancel rename"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="space-y-1.5">
+                                <div className="flex items-start justify-between gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => onLoadThread(thread)}
+                                    className="text-left flex-1 min-w-0 space-y-0.5"
+                                  >
+                                    <p className="text-xs font-medium text-slate-900 dark:text-slate-100 line-clamp-2">
+                                      {thread.title}
+                                    </p>
+                                    <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums truncate">
+                                      {thread.turnCount > 1 ? `${thread.turnCount} turns · ` : ''}
+                                      {thread.latestRun.agentName ? `${thread.latestRun.agentName} · ` : ''}
+                                      {thread.latestRun.provider} · {(thread.latestRun.durationMs / 1000).toFixed(1)}s
+                                    </p>
+                                  </button>
+
+                                  <div className="flex items-center gap-0.5 shrink-0">
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        setMovingThreadId(isMoving ? null : thread.threadId)
+                                      }
+                                      className={`p-1 rounded transition-colors ${
+                                        isMoving
+                                          ? 'text-blue-600 bg-blue-50 dark:bg-blue-950/50'
+                                          : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                                      }`}
+                                      title="Move chat to another project"
+                                      aria-label={`Move ${thread.title} to another project`}
+                                    >
+                                      <FolderInput className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => startRenameThread(thread)}
+                                      className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                                      title="Rename chat"
+                                      aria-label={`Rename ${thread.title}`}
+                                    >
+                                      <Pencil className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => onDeleteThread(thread)}
+                                      className="p-1 rounded text-slate-400 hover:text-red-600 dark:hover:text-red-400"
+                                      title="Delete chat"
+                                      aria-label={`Delete ${thread.title}`}
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </div>
+
+                                {isMoving && (
+                                  <div className="flex items-center gap-1.5 pt-1">
+                                    <select
+                                      aria-label="Move chat to project"
+                                      disabled={savingMove}
+                                      value={thread.projectId || ''}
+                                      onChange={(e) =>
+                                        void handleMoveThread(thread, e.target.value || null)
+                                      }
+                                      className="h-7 flex-1 min-w-0 px-2 text-[11px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-200"
+                                    >
+                                      <option value="">General / Unassigned</option>
+                                      {projects.map((opt) => (
+                                        <option key={opt.id} value={opt.id}>
+                                          {opt.name}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <button
+                                      type="button"
+                                      onClick={() => setMovingThreadId(null)}
+                                      className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                                      aria-label="Close move picker"
+                                    >
+                                      <X className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
+          {/* General / Unassigned Folder */}
+          {(() => {
+            const generalThreads = threadsByFolder.get('__unassigned__') || [];
+            const isSearching = Boolean(chatSearch.trim());
+            const isCollapsed = !isSearching && Boolean(collapsedFolders.__unassigned__);
+
+            return (
+              <div className="bg-white dark:bg-slate-900">
+                <div
+                  className={`px-3.5 py-2.5 flex items-center justify-between gap-2 transition-colors ${
+                    activeProjectId === null
+                      ? 'bg-slate-100/90 dark:bg-slate-800/70'
+                      : 'bg-slate-50/70 dark:bg-slate-950/40 hover:bg-slate-100/60 dark:hover:bg-slate-800/40'
+                  }`}
+                >
+                  <button
+                    type="button"
+                    onClick={() => toggleFolder('__unassigned__')}
+                    className="flex items-center gap-2 min-w-0 flex-1 text-left"
+                  >
+                    {isCollapsed ? (
+                      <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                    )}
+                    <span className="w-2.5 h-2.5 rounded-full shrink-0 bg-slate-400" />
+                    <span className="text-xs font-semibold text-slate-700 dark:text-slate-300 truncate">
+                      General / Unassigned
+                    </span>
+                    <span className="text-[11px] font-mono tabular-nums text-slate-400 shrink-0">
+                      {generalThreads.length}
+                    </span>
+                  </button>
+
+                  <div className="flex items-center gap-1 shrink-0">
+                    {projects.length > 0 && generalThreads.length > 0 && (
                       <button
                         type="button"
-                        disabled={savingRename || !editingTitle.trim()}
-                        onClick={() => void commitRenameRun(run.id)}
-                        className="p-1.5 rounded bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
-                        aria-label="Save run name"
+                        onClick={openBulkMovePicker}
+                        className={`px-1.5 py-0.5 inline-flex items-center gap-1 text-[11px] font-medium rounded border transition-colors ${
+                          bulkMoveOpen
+                            ? 'border-blue-300 dark:border-blue-700 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
+                            : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:border-blue-300 hover:text-blue-600 dark:hover:text-blue-400'
+                        }`}
+                        title="Assign all unassigned chats to a project"
                       >
-                        <Check className="w-3.5 h-3.5" />
+                        <FolderInput className="w-3 h-3" />
+                        <span>Move all</span>
                       </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCollapsedFolders((prev) => ({ ...prev, __unassigned__: false }));
+                        onStartNewThread(null);
+                      }}
+                      className="p-1 rounded text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:bg-white dark:hover:bg-slate-800 shrink-0"
+                      title="New general chat"
+                      aria-label="Start new general chat"
+                    >
+                      <Plus className="w-3.5 h-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {bulkMoveOpen && projects.length > 0 && generalThreads.length > 0 && (
+                  <div className="px-3.5 py-2.5 bg-blue-50/70 dark:bg-blue-950/30 border-y border-blue-100 dark:border-blue-900/60 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-[11px] font-medium text-blue-900 dark:text-blue-200">
+                        Assign all unassigned chats to:
+                      </p>
                       <button
                         type="button"
-                        onClick={() => setEditingRunId(null)}
-                        className="p-1.5 rounded border border-slate-200 dark:border-slate-700 text-slate-500"
-                        aria-label="Cancel rename"
+                        onClick={() => setBulkMoveOpen(false)}
+                        className="p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                        aria-label="Cancel bulk move"
                       >
                         <X className="w-3.5 h-3.5" />
                       </button>
                     </div>
-                  ) : (
-                    <div className="flex items-start justify-between gap-2">
+                    <div className="flex items-center gap-1.5">
+                      <select
+                        aria-label="Target project for all unassigned chats"
+                        disabled={savingBulkMove}
+                        value={bulkTargetProjectId}
+                        onChange={(e) => setBulkTargetProjectId(e.target.value)}
+                        className="h-7 flex-1 min-w-0 px-2 text-xs rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+                      >
+                        {projects.map((opt) => (
+                          <option key={opt.id} value={opt.id}>
+                            {opt.name}
+                          </option>
+                        ))}
+                      </select>
                       <button
                         type="button"
-                        onClick={() => setSelectedHistoryRunId(run.id)}
-                        className="text-left flex-1 min-w-0 space-y-1"
+                        disabled={!bulkTargetProjectId || savingBulkMove}
+                        onClick={() => void handleBulkMoveUnassigned()}
+                        className="h-7 px-2.5 text-xs font-medium rounded bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50 whitespace-nowrap"
                       >
-                        <p className="text-xs font-semibold text-slate-900 dark:text-slate-100 line-clamp-2">
-                          {displayTitle}
-                        </p>
-                        <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums truncate">
-                          {run.agentName ? `${run.agentName} · ` : ''}
-                          {run.provider} · {run.steps.length} steps · {(run.durationMs / 1000).toFixed(1)}s
-                        </p>
+                        {savingBulkMove ? 'Moving...' : 'Assign All'}
                       </button>
-
-                      <div className="flex items-center gap-0.5 shrink-0">
-                        <button
-                          type="button"
-                          onClick={() => startRenameRun(run)}
-                          className="p-1.5 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
-                          title="Edit run name"
-                          aria-label={`Edit name of ${displayTitle}`}
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (selected) setSelectedHistoryRunId(null);
-                            onDeleteRun(run.id);
-                          }}
-                          className="p-1.5 rounded text-slate-400 hover:text-red-600 dark:hover:text-red-400"
-                          aria-label="Delete run record"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
                     </div>
-                  )}
-                </div>
-              );
-            })
-          )}
+                  </div>
+                )}
+
+                {!isCollapsed && (
+                  <div className="divide-y divide-slate-100 dark:divide-slate-800/80">
+                    {generalThreads.length === 0 ? (
+                      <div className="px-5 py-5 text-center space-y-1">
+                        <p className="text-xs font-medium text-slate-600 dark:text-slate-300">
+                          {isSearching ? 'No matching chats found' : 'No unassigned chats'}
+                        </p>
+                        {!isSearching && (
+                          <p className="text-[11px] text-slate-400 dark:text-slate-500">
+                            Completed chats are grouped here or inside your active Project Workspace.
+                          </p>
+                        )}
+                      </div>
+                    ) : (
+                      generalThreads.map((thread) => {
+                        const isSelected = activeThreadId === thread.threadId;
+                        const isEditing = editingThreadId === thread.threadId;
+                        const isMoving = movingThreadId === thread.threadId;
+
+                        return (
+                          <div
+                            key={thread.threadId}
+                            className={`pl-5 pr-3.5 py-2.5 border-l-2 transition-colors ${
+                              isSelected
+                                ? 'border-l-slate-600 dark:border-l-slate-300 bg-slate-100/80 dark:bg-slate-800/80'
+                                : 'border-l-transparent hover:bg-slate-50 dark:hover:bg-slate-800/40'
+                            }`}
+                          >
+                            {isEditing ? (
+                              <div className="flex items-center gap-1.5">
+                                <input
+                                  type="text"
+                                  value={editingTitle}
+                                  maxLength={140}
+                                  autoFocus
+                                  onChange={(e) => setEditingTitle(e.target.value)}
+                                  onKeyDown={(e) => {
+                                    if (e.key === 'Enter') {
+                                      e.preventDefault();
+                                      void commitRenameThread(thread);
+                                    } else if (e.key === 'Escape') {
+                                      setEditingThreadId(null);
+                                    }
+                                  }}
+                                  className="h-7 flex-1 min-w-0 px-2 text-xs font-medium rounded border border-blue-400 bg-white dark:bg-slate-950 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={savingRename || !editingTitle.trim()}
+                                  onClick={() => void commitRenameThread(thread)}
+                                  className="p-1 rounded bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
+                                  aria-label="Save chat title"
+                                >
+                                  <Check className="w-3 h-3" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setEditingThreadId(null)}
+                                  className="p-1 rounded border border-slate-200 dark:border-slate-700 text-slate-500"
+                                  aria-label="Cancel rename"
+                                >
+                                  <X className="w-3 h-3" />
+                                </button>
+                              </div>
+                            ) : (
+                              <div className="space-y-1.5">
+                                <div className="flex items-start justify-between gap-2">
+                                  <button
+                                    type="button"
+                                    onClick={() => onLoadThread(thread)}
+                                    className="text-left flex-1 min-w-0 space-y-0.5"
+                                  >
+                                    <p className="text-xs font-medium text-slate-900 dark:text-slate-100 line-clamp-2">
+                                      {thread.title}
+                                    </p>
+                                    <p className="text-[11px] font-mono text-slate-500 dark:text-slate-400 tabular-nums truncate">
+                                      {thread.turnCount > 1 ? `${thread.turnCount} turns · ` : ''}
+                                      {thread.latestRun.agentName ? `${thread.latestRun.agentName} · ` : ''}
+                                      {thread.latestRun.provider} · {(thread.latestRun.durationMs / 1000).toFixed(1)}s
+                                    </p>
+                                  </button>
+
+                                  <div className="flex items-center gap-0.5 shrink-0">
+                                    {projects.length > 0 && (
+                                      <button
+                                        type="button"
+                                        onClick={() =>
+                                          setMovingThreadId(isMoving ? null : thread.threadId)
+                                        }
+                                        className={`p-1 rounded transition-colors ${
+                                          isMoving
+                                            ? 'text-blue-600 bg-blue-50 dark:bg-blue-950/50'
+                                            : 'text-slate-400 hover:text-slate-700 dark:hover:text-slate-200'
+                                        }`}
+                                        title="Assign chat to a project"
+                                        aria-label={`Assign ${thread.title} to a project`}
+                                      >
+                                        <FolderInput className="w-3.5 h-3.5" />
+                                      </button>
+                                    )}
+                                    <button
+                                      type="button"
+                                      onClick={() => startRenameThread(thread)}
+                                      className="p-1 rounded text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                                      title="Rename chat"
+                                      aria-label={`Rename ${thread.title}`}
+                                    >
+                                      <Pencil className="w-3.5 h-3.5" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => onDeleteThread(thread)}
+                                      className="p-1 rounded text-slate-400 hover:text-red-600 dark:hover:text-red-400"
+                                      title="Delete chat"
+                                      aria-label={`Delete ${thread.title}`}
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5" />
+                                    </button>
+                                  </div>
+                                </div>
+
+                                {isMoving && (
+                                  <div className="flex items-center gap-1.5 pt-1">
+                                    <select
+                                      aria-label="Move chat to project"
+                                      disabled={savingMove}
+                                      value=""
+                                      onChange={(e) => {
+                                        if (e.target.value) {
+                                          void handleMoveThread(thread, e.target.value);
+                                        }
+                                      }}
+                                      className="h-7 flex-1 min-w-0 px-2 text-[11px] rounded border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 text-slate-800 dark:text-slate-200"
+                                    >
+                                      <option value="">Move to project...</option>
+                                      {projects.map((opt) => (
+                                        <option key={opt.id} value={opt.id}>
+                                          {opt.name}
+                                        </option>
+                                      ))}
+                                    </select>
+                                    <button
+                                      type="button"
+                                      onClick={() => setMovingThreadId(null)}
+                                      className="p-1 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200"
+                                      aria-label="Close move picker"
+                                    >
+                                      <X className="w-3 h-3" />
+                                    </button>
+                                  </div>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })()}
         </div>
       </div>
     </div>

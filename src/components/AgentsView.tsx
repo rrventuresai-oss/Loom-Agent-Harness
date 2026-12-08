@@ -137,8 +137,17 @@ export function AgentsView({
   const [newBotStyle, setNewBotStyle] = useState<AgentBotStyle>('pulse');
   const [newAccentColor, setNewAccentColor] = useState<AgentAccentColor>('indigo');
   const [newSystemPrompt, setNewSystemPrompt] = useState(AGENT_BOT_PRESETS[0].systemPrompt);
-  const [newOptionId, setNewOptionId] = useState('builtin_gemini');
-  const [newModel, setNewModel] = useState('gemini-4-hydrogen');
+  const defaultVaultOption = useMemo(
+    () => providerOptions.find((o) => !o.isBuiltIn) || null,
+    [providerOptions]
+  );
+
+  const [newOptionId, setNewOptionId] = useState(
+    () => providerOptions.find((o) => !o.isBuiltIn)?.id || ''
+  );
+  const [newModel, setNewModel] = useState(
+    () => providerOptions.find((o) => !o.isBuiltIn)?.model || ''
+  );
   const [newComputerEnabled, setNewComputerEnabled] = useState(true);
   const [newWebEnabled, setNewWebEnabled] = useState(true);
   const [newMemoryEnabled, setNewMemoryEnabled] = useState(true);
@@ -159,8 +168,8 @@ export function AgentsView({
   const [editSystemPrompt, setEditSystemPrompt] = useState('');
   const [editBotStyle, setEditBotStyle] = useState<AgentBotStyle>('pulse');
   const [editAccentColor, setEditAccentColor] = useState<AgentAccentColor>('indigo');
-  const [editOptionId, setEditOptionId] = useState('builtin_gemini');
-  const [editModel, setEditModel] = useState('gemini-4-hydrogen');
+  const [editOptionId, setEditOptionId] = useState('');
+  const [editModel, setEditModel] = useState('');
   const [editComputerEnabled, setEditComputerEnabled] = useState(true);
   const [editWebEnabled, setEditWebEnabled] = useState(true);
   const [editMemoryEnabled, setEditMemoryEnabled] = useState(true);
@@ -193,9 +202,9 @@ export function AgentsView({
     const matchingOpt =
       providerOptions.find((o) => o.vaultEntry?.id === selectedAgent.vaultEntryId) ||
       providerOptions.find((o) => o.provider === selectedAgent.provider) ||
-      providerOptions[0];
-    setEditOptionId(matchingOpt?.id || 'builtin_gemini');
-    setEditModel(selectedAgent.model || matchingOpt?.model || 'gemini-4-hydrogen');
+      defaultVaultOption;
+    setEditOptionId(matchingOpt?.id || '');
+    setEditModel(selectedAgent.model || matchingOpt?.model || '');
     setEditComputerEnabled(selectedAgent.computerEnabled);
     setEditWebEnabled(selectedAgent.webEnabled);
     setEditMemoryEnabled(selectedAgent.memoryEnabled);
@@ -232,9 +241,10 @@ export function AgentsView({
     setNewAccentColor(preset.accentColor);
     setNewSystemPrompt(preset.systemPrompt);
     setStarterFiles(preset.starterFiles);
-    if (providerOptions[0]) {
-      setNewOptionId(providerOptions[0].id);
-      setNewModel(providerOptions[0].model);
+    const preferredOpt = defaultVaultOption || providerOptions[0];
+    if (preferredOpt) {
+      setNewOptionId(preferredOpt.id);
+      setNewModel(preferredOpt.model);
     }
     setCreating(true);
     setError(null);
@@ -246,7 +256,7 @@ export function AgentsView({
     setBusy(true);
     setError(null);
     try {
-      const opt = providerOptions.find((o) => o.id === newOptionId) || providerOptions[0];
+      const opt = providerOptions.find((o) => o.id === newOptionId) || defaultVaultOption || providerOptions[0];
       const cleanHandle = sanitizeAgentHandle(newHandle || newName);
       const id = await onCreateAgent(
         {

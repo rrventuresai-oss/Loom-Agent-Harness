@@ -11,6 +11,7 @@ import {
   updateDoc,
   where,
   getDocs,
+  writeBatch,
 } from 'firebase/firestore';
 import {
   type AgentAccentColor,
@@ -22,6 +23,8 @@ import {
   type MemoryCategory,
   type MemoryItem,
   type MemorySource,
+  type ProjectAccentColor,
+  type ProjectWorkspace,
   type ScheduledTask,
   type ScheduledTaskLastStatus,
   type ScheduledTaskScheduleType,
@@ -41,6 +44,7 @@ import {
   deriveRunSubjectTitle,
   generateDocId,
   sanitizeAgentHandle,
+  sanitizeProjectSlug,
   sanitizeSlug,
 } from '../types/loom';
 import { OperationType, db, handleFirestoreError } from './firebase';
@@ -61,8 +65,8 @@ export async function ensureUserProfile(
       uid,
       displayName: cleanName,
       storageMode: 'firebase' as StorageMode,
-      defaultProvider: 'gemini',
-      defaultModel: 'gemini-4-hydrogen',
+      defaultProvider: '',
+      defaultModel: '',
       createdAt: serverTimestamp(),
       updatedAt: serverTimestamp(),
     };
@@ -71,8 +75,8 @@ export async function ensureUserProfile(
       uid,
       displayName: cleanName,
       storageMode: 'firebase',
-      defaultProvider: 'gemini',
-      defaultModel: 'gemini-4-hydrogen',
+      defaultProvider: '',
+      defaultModel: '',
     };
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
@@ -126,6 +130,108 @@ export function subscribeUserProfile(uid: string, cb: (profile: UserProfile | nu
   );
 }
 
+// ---------------- PROJECT WORKSPACES ----------------
+export function subscribeProjects(uid: string, cb: (items: ProjectWorkspace[]) => void) {
+  const path = `users/${uid}/projects`;
+  const q = query(
+    collection(db, 'users', uid, 'projects'),
+    where('ownerId', '==', uid),
+    orderBy('updatedAt', 'desc')
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const items = snap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<ProjectWorkspace, 'id'>),
+      }));
+      cb(items);
+    },
+    (err) => handleFirestoreError(err, OperationType.LIST, path)
+  );
+}
+
+export async function createProjectWorkspace(
+  uid: string,
+  input: {
+    name: string;
+    slug?: string;
+    description: string;
+    instructions: string;
+    color: ProjectAccentColor;
+    defaultAgentId?: string;
+    driveFolderId?: string;
+    driveFolderName?: string;
+  }
+): Promise<string> {
+  const id = generateDocId('prj');
+  const path = `users/${uid}/projects/${id}`;
+  const cleanName = (input.name.trim() || 'Untitled Project').slice(0, BLUEPRINT_LIMITS.projectNameMax);
+  const payload: Record<string, unknown> = {
+    ownerId: uid,
+    name: cleanName,
+    slug: sanitizeProjectSlug(input.slug || cleanName),
+    description: input.description.trim().slice(0, BLUEPRINT_LIMITS.projectDescMax),
+    instructions: input.instructions.trim().slice(0, BLUEPRINT_LIMITS.projectInstructionsMax),
+    color: input.color,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (input.defaultAgentId) payload.defaultAgentId = input.defaultAgentId.trim().slice(0, 128);
+  if (input.driveFolderId) payload.driveFolderId = input.driveFolderId.trim().slice(0, 128);
+  if (input.driveFolderName) payload.driveFolderName = input.driveFolderName.trim().slice(0, 120);
+
+  try {
+    await setDoc(doc(db, 'users', uid, 'projects', id), payload);
+    return id;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function updateProjectWorkspace(
+  uid: string,
+  projectId: string,
+  updates: {
+    name: string;
+    slug: string;
+    description: string;
+    instructions: string;
+    color: ProjectAccentColor;
+    defaultAgentId?: string;
+    driveFolderId?: string;
+    driveFolderName?: string;
+  }
+): Promise<void> {
+  const path = `users/${uid}/projects/${projectId}`;
+  const cleanName = (updates.name.trim() || 'Untitled Project').slice(0, BLUEPRINT_LIMITS.projectNameMax);
+  const payload: Record<string, unknown> = {
+    name: cleanName,
+    slug: sanitizeProjectSlug(updates.slug || cleanName),
+    description: updates.description.trim().slice(0, BLUEPRINT_LIMITS.projectDescMax),
+    instructions: updates.instructions.trim().slice(0, BLUEPRINT_LIMITS.projectInstructionsMax),
+    color: updates.color,
+    defaultAgentId: (updates.defaultAgentId || '').trim().slice(0, 128),
+    driveFolderId: (updates.driveFolderId || '').trim().slice(0, 128),
+    driveFolderName: (updates.driveFolderName || '').trim().slice(0, 120),
+    updatedAt: serverTimestamp(),
+  };
+  try {
+    await updateDoc(doc(db, 'users', uid, 'projects', projectId), payload);
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteProjectWorkspace(uid: string, projectId: string): Promise<void> {
+  const path = `users/${uid}/projects/${projectId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'projects', projectId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
 // ---------------- MEMORIES ----------------
 export function subscribeMemories(uid: string, cb: (items: MemoryItem[]) => void) {
   const path = `users/${uid}/memories`;
@@ -153,6 +259,7 @@ export async function createMemory(
     importance: number;
     source: MemorySource;
     tags: string[];
+    projectId?: string;
   }
 ): Promise<string> {
   const id = generateDocId('mem');
@@ -162,18 +269,23 @@ export async function createMemory(
     .filter(Boolean)
     .slice(0, BLUEPRINT_LIMITS.memoryTagsMax);
 
+  const payload: Record<string, unknown> = {
+    ownerId: uid,
+    title: (input.title.trim() || 'Untitled memory').slice(0, BLUEPRINT_LIMITS.memoryTitleMax),
+    content: (input.content.trim() || 'Empty').slice(0, BLUEPRINT_LIMITS.memoryContentMax),
+    category: input.category,
+    importance: Math.min(5, Math.max(1, Math.round(input.importance || 3))),
+    source: input.source,
+    tags: cleanTags,
+    createdAt: serverTimestamp(),
+    updatedAt: serverTimestamp(),
+  };
+  if (input.projectId && input.projectId.trim()) {
+    payload.projectId = input.projectId.trim().slice(0, 128);
+  }
+
   try {
-    await setDoc(doc(db, 'users', uid, 'memories', id), {
-      ownerId: uid,
-      title: (input.title.trim() || 'Untitled memory').slice(0, BLUEPRINT_LIMITS.memoryTitleMax),
-      content: (input.content.trim() || 'Empty').slice(0, BLUEPRINT_LIMITS.memoryContentMax),
-      category: input.category,
-      importance: Math.min(5, Math.max(1, Math.round(input.importance || 3))),
-      source: input.source,
-      tags: cleanTags,
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    });
+    await setDoc(doc(db, 'users', uid, 'memories', id), payload);
     return id;
   } catch (error) {
     handleFirestoreError(error, OperationType.CREATE, path);
@@ -189,6 +301,7 @@ export async function updateMemory(
     category: MemoryCategory;
     importance: number;
     tags: string[];
+    projectId?: string;
   }
 ): Promise<void> {
   const path = `users/${uid}/memories/${memoryId}`;
@@ -196,15 +309,19 @@ export async function updateMemory(
     .map((t) => t.trim().slice(0, BLUEPRINT_LIMITS.memoryTagLenMax))
     .filter(Boolean)
     .slice(0, BLUEPRINT_LIMITS.memoryTagsMax);
+  const payload: Record<string, unknown> = {
+    title: (updates.title.trim() || 'Untitled memory').slice(0, BLUEPRINT_LIMITS.memoryTitleMax),
+    content: (updates.content.trim() || 'Empty').slice(0, BLUEPRINT_LIMITS.memoryContentMax),
+    category: updates.category,
+    importance: Math.min(5, Math.max(1, Math.round(updates.importance || 3))),
+    tags: cleanTags,
+    updatedAt: serverTimestamp(),
+  };
+  if (updates.projectId !== undefined) {
+    payload.projectId = updates.projectId.trim().slice(0, 128);
+  }
   try {
-    await updateDoc(doc(db, 'users', uid, 'memories', memoryId), {
-      title: (updates.title.trim() || 'Untitled memory').slice(0, BLUEPRINT_LIMITS.memoryTitleMax),
-      content: (updates.content.trim() || 'Empty').slice(0, BLUEPRINT_LIMITS.memoryContentMax),
-      category: updates.category,
-      importance: Math.min(5, Math.max(1, Math.round(updates.importance || 3))),
-      tags: cleanTags,
-      updatedAt: serverTimestamp(),
-    });
+    await updateDoc(doc(db, 'users', uid, 'memories', memoryId), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -569,18 +686,31 @@ export async function rotateVaultEntrySecret(
     iv: string;
     authTag: string;
     status?: VaultStatus;
+    accountHandle?: string;
+    baseUrl?: string;
+    authMethod?: VaultAuthMethod;
   }
 ): Promise<void> {
   const path = `users/${uid}/vault/${entryId}`;
+  const payload: Record<string, unknown> = {
+    maskedPreview: updates.maskedPreview.slice(0, 64),
+    ciphertext: updates.ciphertext.slice(0, 8000),
+    iv: updates.iv.slice(0, 64),
+    authTag: updates.authTag.slice(0, 64),
+    status: updates.status ?? 'connected',
+    updatedAt: serverTimestamp(),
+  };
+  if (updates.accountHandle !== undefined) {
+    payload.accountHandle = updates.accountHandle.trim().slice(0, 120);
+  }
+  if (updates.baseUrl !== undefined) {
+    payload.baseUrl = updates.baseUrl.trim().slice(0, BLUEPRINT_LIMITS.vaultUrlMax);
+  }
+  if (updates.authMethod !== undefined) {
+    payload.authMethod = updates.authMethod;
+  }
   try {
-    await updateDoc(doc(db, 'users', uid, 'vault', entryId), {
-      maskedPreview: updates.maskedPreview.slice(0, 64),
-      ciphertext: updates.ciphertext.slice(0, 4000),
-      iv: updates.iv.slice(0, 120),
-      authTag: updates.authTag.slice(0, 120),
-      status: updates.status ?? 'connected',
-      updatedAt: serverTimestamp(),
-    });
+    await updateDoc(doc(db, 'users', uid, 'vault', entryId), payload);
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -656,8 +786,8 @@ export async function createAgentProfile(
       0,
       BLUEPRINT_LIMITS.agentPromptMax
     ),
-    provider: input.provider.trim().slice(0, 48) || 'gemini',
-    model: input.model.trim().slice(0, 100) || 'gemini-4-hydrogen',
+    provider: input.provider.trim().slice(0, 48),
+    model: input.model.trim().slice(0, 100),
     computerEnabled: Boolean(input.computerEnabled),
     webEnabled: Boolean(input.webEnabled),
     memoryEnabled: Boolean(input.memoryEnabled),
@@ -733,8 +863,8 @@ export async function updateAgentProfile(
       0,
       BLUEPRINT_LIMITS.agentPromptMax
     ),
-    provider: updates.provider.trim().slice(0, 48) || 'gemini',
-    model: updates.model.trim().slice(0, 100) || 'gemini-4-hydrogen',
+    provider: updates.provider.trim().slice(0, 48),
+    model: updates.model.trim().slice(0, 100),
     computerEnabled: Boolean(updates.computerEnabled),
     webEnabled: Boolean(updates.webEnabled),
     memoryEnabled: Boolean(updates.memoryEnabled),
@@ -922,7 +1052,7 @@ export function subscribeAgentRuns(uid: string, cb: (items: AgentRun[]) => void)
     q,
     (snap) => {
       const items = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AgentRun, 'id'>) }));
-      cb(items.slice(0, 40));
+      cb(items.slice(0, 120));
     },
     (err) => handleFirestoreError(err, OperationType.LIST, path)
   );
@@ -953,6 +1083,12 @@ export async function saveCompletedAgentRun(
     createdAt: serverTimestamp(),
     updatedAt: serverTimestamp(),
   };
+  if (input.projectId && input.projectId.trim()) {
+    payload.projectId = input.projectId.trim().slice(0, 128);
+  }
+  if (input.threadId && input.threadId.trim()) {
+    payload.threadId = input.threadId.trim().slice(0, 128);
+  }
   if (input.agentId) payload.agentId = input.agentId.slice(0, 128);
   if (input.agentName) payload.agentName = input.agentName.slice(0, 100);
 
@@ -980,12 +1116,93 @@ export async function renameAgentRun(uid: string, runId: string, title: string):
   }
 }
 
+export async function assignAgentRunProject(
+  uid: string,
+  runId: string,
+  projectId: string
+): Promise<void> {
+  const path = `users/${uid}/runs/${runId}`;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'runs', runId), {
+      projectId: (projectId || '').trim().slice(0, 128),
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function moveThreadRunsToProject(
+  uid: string,
+  runIds: string[],
+  projectId: string
+): Promise<void> {
+  for (const runId of runIds) {
+    await assignAgentRunProject(uid, runId, projectId);
+  }
+}
+
+export async function bulkAssignUnassignedRunsToProject(
+  uid: string,
+  targetProjectId: string,
+  validProjectIds: string[]
+): Promise<number> {
+  const cleanProjectId = targetProjectId.trim().slice(0, 128);
+  if (!cleanProjectId) {
+    throw new Error('Please choose a target project workspace.');
+  }
+  const path = `users/${uid}/runs`;
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'users', uid, 'runs'), where('ownerId', '==', uid))
+    );
+    const validSet = new Set(validProjectIds);
+    const toUpdate = snap.docs.filter((d) => {
+      const data = d.data() as Partial<AgentRun>;
+      const current = typeof data.projectId === 'string' ? data.projectId.trim() : '';
+      return !current || !validSet.has(current);
+    });
+
+    const BATCH_LIMIT = 400;
+    for (let i = 0; i < toUpdate.length; i += BATCH_LIMIT) {
+      const batch = writeBatch(db);
+      const chunk = toUpdate.slice(i, i + BATCH_LIMIT);
+      for (const docSnap of chunk) {
+        batch.update(docSnap.ref, {
+          projectId: cleanProjectId,
+          updatedAt: serverTimestamp(),
+        });
+      }
+      await batch.commit();
+    }
+    return toUpdate.length;
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function renameThreadRuns(
+  uid: string,
+  runIds: string[],
+  title: string
+): Promise<void> {
+  for (const runId of runIds) {
+    await renameAgentRun(uid, runId, title);
+  }
+}
+
 export async function deleteAgentRun(uid: string, runId: string): Promise<void> {
   const path = `users/${uid}/runs/${runId}`;
   try {
     await deleteDoc(doc(db, 'users', uid, 'runs', runId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export async function deleteThreadRuns(uid: string, runIds: string[]): Promise<void> {
+  for (const runId of runIds) {
+    await deleteAgentRun(uid, runId);
   }
 }
 
@@ -1142,6 +1359,7 @@ export async function createScheduledTask(
     intervalMinutes?: number;
     timezone: string;
     targetType: ScheduledTaskTargetType;
+    projectId?: string;
     agentId?: string;
     workflowId?: string;
     prompt: string;
@@ -1172,6 +1390,9 @@ export async function createScheduledTask(
   if (input.scheduleType === 'interval' && input.intervalMinutes !== undefined) {
     payload.intervalMinutes = Math.min(43200, Math.max(1, Math.round(input.intervalMinutes)));
   }
+  if (input.projectId && input.projectId.trim()) {
+    payload.projectId = input.projectId.trim().slice(0, 128);
+  }
   if (input.agentId) payload.agentId = input.agentId.trim().slice(0, 128);
   if (input.workflowId) payload.workflowId = input.workflowId.trim().slice(0, 128);
   if (input.nextRunAt) payload.nextRunAt = input.nextRunAt.slice(0, 64);
@@ -1195,6 +1416,7 @@ export async function updateScheduledTask(
     intervalMinutes?: number;
     timezone: string;
     targetType: ScheduledTaskTargetType;
+    projectId?: string;
     agentId?: string;
     workflowId?: string;
     prompt: string;
@@ -1211,6 +1433,7 @@ export async function updateScheduledTask(
     cronExpression: updates.cronExpression.trim().slice(0, BLUEPRINT_LIMITS.taskCronMax),
     timezone: (updates.timezone.trim() || 'UTC').slice(0, 64),
     targetType: updates.targetType,
+    projectId: (updates.projectId || '').trim().slice(0, 128),
     agentId: (updates.agentId || '').trim().slice(0, 128),
     workflowId: (updates.workflowId || '').trim().slice(0, 128),
     prompt: (updates.prompt.trim() || 'Run scheduled check').slice(0, BLUEPRINT_LIMITS.taskPromptMax),

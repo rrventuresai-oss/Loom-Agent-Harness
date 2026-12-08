@@ -5,13 +5,18 @@
 
 import type { User } from 'firebase/auth';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { AgentConsoleView, type ConsoleMessage } from './components/AgentConsoleView';
+import {
+  AgentConsoleView,
+  type ChatThreadGroup,
+  type ConsoleMessage,
+} from './components/AgentConsoleView';
 import { AgentsView } from './components/AgentsView';
 import { AuthGate } from './components/AuthGate';
 import { ConfirmActionModal, type ConfirmActionRequest } from './components/ConfirmActionModal';
 import { DriveStorageView } from './components/DriveStorageView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { MemoryView } from './components/MemoryView';
+import { ProjectModal } from './components/ProjectModal';
 import { SchedulerView } from './components/SchedulerView';
 import { Sidebar } from './components/Sidebar';
 import { SkillsView } from './components/SkillsView';
@@ -33,8 +38,10 @@ import {
   subscribeAuthState,
 } from './lib/firebase';
 import {
+  bulkAssignUnassignedRunsToProject,
   createAgentProfile,
   createMemory,
+  createProjectWorkspace,
   createScheduledTask,
   createSkill,
   createTelegramBridge,
@@ -42,11 +49,12 @@ import {
   createWorkflow,
   deleteAgentComputerFile,
   deleteAgentProfile,
-  deleteAgentRun,
   deleteMemory,
+  deleteProjectWorkspace,
   deleteScheduledTask,
   deleteSkill,
   deleteTelegramBridge,
+  deleteThreadRuns,
   deleteVaultEntry,
   deleteWorkflow,
   ensureUserProfile,
@@ -54,16 +62,18 @@ import {
   incrementSkillUsage,
   linkDriveFolderToProfile,
   listAgentComputerFilesOnce,
+  moveThreadRunsToProject,
   normalizeComputerPath,
   recordScheduledTaskExecution,
   recordWorkflowRun,
-  renameAgentRun,
+  renameThreadRuns,
   rotateVaultEntrySecret,
   saveCompletedAgentRun,
   subscribeAgentComputerFiles,
   subscribeAgentRuns,
   subscribeAgents,
   subscribeMemories,
+  subscribeProjects,
   subscribeScheduledTasks,
   subscribeSkills,
   subscribeTelegramBridges,
@@ -74,6 +84,7 @@ import {
   toggleSkillEnabled,
   updateAgentProfile,
   updateMemory,
+  updateProjectWorkspace,
   updateScheduledTask,
   updateSkill,
   updateTelegramBridge,
@@ -105,6 +116,8 @@ import {
   type NavSection,
   type PendingDriveAction,
   type PendingWorkspaceAction,
+  type ProjectAccentColor,
+  type ProjectWorkspace,
   type ScheduledTask,
   type SchedulerRuntimeStatus,
   type SchedulerSyncEvent,
@@ -148,6 +161,7 @@ function WorkspaceApp() {
 
   // Firestore real-time state
   const [profile, setProfile] = useState<UserProfile | null>(null);
+  const [projects, setProjects] = useState<ProjectWorkspace[]>([]);
   const [memories, setMemories] = useState<MemoryItem[]>([]);
   const [skills, setSkills] = useState<SkillItem[]>([]);
   const [workflows, setWorkflows] = useState<WorkflowItem[]>([]);
@@ -169,11 +183,16 @@ function WorkspaceApp() {
     lastAttemptAt: number;
   }>({ bridgeId: null, inFlight: false, failures: 0, lastAttemptAt: 0 });
 
-  // Active LLM Selection
-  const [selectedOptionId, setSelectedOptionId] = useState('builtin_gemini');
-  const [selectedModel, setSelectedModel] = useState('gemini-4-hydrogen');
+  // Active LLM Selection (never defaults to Google Gemini; prefers connected Vault LLMs)
+  const [selectedOptionId, setSelectedOptionId] = useState('');
+  const [selectedModel, setSelectedModel] = useState('');
+  const userExplicitlySelectedLlmRef = useRef(false);
 
-  // Agent Console & AI Agent Computer state
+  // Agent Console, Project Workspaces & Multi-Turn Thread state
+  const [activeProjectId, setActiveProjectId] = useState<string | null>(null);
+  const [activeThreadId, setActiveThreadId] = useState<string | null>(null);
+  const [projectModalOpen, setProjectModalOpen] = useState(false);
+  const [editingProject, setEditingProject] = useState<ProjectWorkspace | null>(null);
   const [selectedConsoleAgentId, setSelectedConsoleAgentId] = useState<string | null>(null);
   const [selectedManageAgentId, setSelectedManageAgentId] = useState<string | null>(null);
   const [manageAgentFiles, setManageAgentFiles] = useState<AgentComputerFile[]>([]);
@@ -240,6 +259,9 @@ function WorkspaceApp() {
   useEffect(() => {
     if (!user) {
       setProfile(null);
+      setProjects([]);
+      setActiveProjectId(null);
+      setActiveThreadId(null);
       setMemories([]);
       setSkills([]);
       setWorkflows([]);
@@ -252,6 +274,9 @@ function WorkspaceApp() {
       setTelegramRuntimeStatus(null);
       setTelegramAutoResumeError(null);
       setManageAgentFiles([]);
+      setSelectedOptionId('');
+      setSelectedModel('');
+      userExplicitlySelectedLlmRef.current = false;
       telegramAutoStartRef.current = { bridgeId: null, inFlight: false, failures: 0, lastAttemptAt: 0 };
       return;
     }
@@ -264,6 +289,7 @@ function WorkspaceApp() {
       if (cancelled) return;
 
       unsubs.push(subscribeUserProfile(user.uid, setProfile));
+      unsubs.push(subscribeProjects(user.uid, setProjects));
       unsubs.push(subscribeMemories(user.uid, setMemories));
       unsubs.push(subscribeSkills(user.uid, setSkills));
       unsubs.push(subscribeWorkflows(user.uid, setWorkflows));
@@ -382,8 +408,7 @@ function WorkspaceApp() {
   useEffect(() => {
     if (!user) return;
     const handleMessage = async (event: MessageEvent) => {
-      const origin = event.origin;
-      if (!origin.endsWith('.run.app') && !origin.includes('localhost')) {
+      if (event.origin !== window.location.origin) {
         return;
       }
       if (event.data?.type !== 'OAUTH_AUTH_SUCCESS') return;
@@ -427,12 +452,12 @@ function WorkspaceApp() {
     return () => window.removeEventListener('message', handleMessage);
   }, [user, showToast]);
 
-  // Build available LLM Provider options (Built-in Gemini + all connected Vault LLM entries)
+  // Build available LLM Provider options (Connected Vault LLM entries first; Google Gemini optional at the bottom)
   const providerOptions: LlmProviderOption[] = useMemo(() => {
     const builtIn: LlmProviderOption = {
       id: 'builtin_gemini',
       provider: 'gemini',
-      label: 'Google Gemini (Built-in)',
+      label: 'Google Gemini (Optional)',
       model: 'gemini-4-hydrogen',
       models: ['gemini-4-hydrogen', 'gemini-3.1-flash-lite'],
       isBuiltIn: true,
@@ -457,12 +482,82 @@ function WorkspaceApp() {
         };
       });
 
-    return [builtIn, ...customLlms];
+    return [...customLlms, builtIn];
   }, [vaultEntries]);
 
   const activeProviderOption = useMemo(() => {
-    return providerOptions.find((o) => o.id === selectedOptionId) || providerOptions[0];
+    if (!selectedOptionId) return null;
+    return providerOptions.find((o) => o.id === selectedOptionId) || null;
   }, [providerOptions, selectedOptionId]);
+
+  const handleSelectProviderOption = useCallback(
+    (optId: string, model: string) => {
+      userExplicitlySelectedLlmRef.current = true;
+      setSelectedOptionId(optId);
+      setSelectedModel(model);
+      try {
+        if (optId) {
+          window.localStorage.setItem('loom_default_llm_option_id', optId);
+        } else {
+          window.localStorage.removeItem('loom_default_llm_option_id');
+        }
+      } catch {
+        // Ignore storage errors
+      }
+      if (user) {
+        const matched = providerOptions.find((o) => o.id === optId);
+        void updateUserProfileSettings(user.uid, {
+          defaultProvider: matched?.provider || '',
+          defaultModel: optId ? model || matched?.model || '' : '',
+        }).catch(() => {});
+      }
+    },
+    [user, providerOptions]
+  );
+
+  // Hydrate default LLM from connected Vault providers (never auto-select Google Gemini)
+  useEffect(() => {
+    const customLlms = providerOptions.filter((o) => !o.isBuiltIn);
+
+    // If current selection was removed from Vault, fall back to another Vault LLM or empty
+    if (selectedOptionId && !providerOptions.some((o) => o.id === selectedOptionId)) {
+      const nextFallback = customLlms[0] || null;
+      setSelectedOptionId(nextFallback?.id || '');
+      setSelectedModel(nextFallback?.model || '');
+      return;
+    }
+
+    // Auto-select preferred Vault LLM when nothing is selected yet
+    if (!selectedOptionId && !userExplicitlySelectedLlmRef.current && customLlms.length > 0) {
+      let savedOptionId = '';
+      try {
+        savedOptionId = window.localStorage.getItem('loom_default_llm_option_id') || '';
+      } catch {
+        savedOptionId = '';
+      }
+
+      const bySavedId =
+        savedOptionId && savedOptionId !== 'builtin_gemini'
+          ? customLlms.find((o) => o.id === savedOptionId)
+          : undefined;
+      const byProfileProvider =
+        !bySavedId && profile?.defaultProvider && profile.defaultProvider !== 'gemini'
+          ? customLlms.find((o) => o.provider === profile.defaultProvider)
+          : undefined;
+      const chosen = bySavedId || byProfileProvider || customLlms[0];
+
+      const chosenModel =
+        byProfileProvider &&
+        chosen.id === byProfileProvider.id &&
+        profile?.defaultModel &&
+        (chosen.models.length === 0 || chosen.models.includes(profile.defaultModel))
+          ? profile.defaultModel
+          : chosen.model;
+
+      setSelectedOptionId(chosen.id);
+      setSelectedModel(chosenModel);
+    }
+  }, [providerOptions, profile, selectedOptionId]);
 
   async function handleSignIn() {
     setAuthBusy(true);
@@ -616,9 +711,9 @@ function WorkspaceApp() {
       );
 
       return {
-        defaultProvider: activeProviderOption.provider,
-        defaultModel: selectedModel,
-        defaultVaultLlmId: activeProviderOption.vaultEntry?.id,
+        defaultProvider: activeProviderOption?.provider || '',
+        defaultModel: activeProviderOption ? selectedModel : '',
+        defaultVaultLlmId: activeProviderOption?.vaultEntry?.id,
         vaultLlms: vaultEntries
           .filter((v) => v.category === 'llm')
           .map((v) => ({
@@ -635,6 +730,14 @@ function WorkspaceApp() {
             ? defaultAgentOverride || undefined
             : activeTelegramBridge?.defaultAgentId || undefined,
         agents: agentsWithFiles,
+        projects: projects.map((p) => ({
+          id: p.id,
+          name: p.name,
+          slug: p.slug,
+          description: p.description,
+          instructions: p.instructions,
+          driveFolderId: p.driveFolderId,
+        })),
         memories: memories.map((m) => ({
           id: m.id,
           title: m.title,
@@ -642,6 +745,7 @@ function WorkspaceApp() {
           category: m.category,
           importance: m.importance,
           tags: m.tags,
+          projectId: m.projectId,
         })),
         skills: skills.map((s) => ({
           id: s.id,
@@ -669,6 +773,7 @@ function WorkspaceApp() {
             category: v.category,
             authMethod: v.authMethod,
             baseUrl: v.baseUrl,
+            accountHandle: v.accountHandle,
             ciphertext: v.ciphertext,
             iv: v.iv,
             authTag: v.authTag,
@@ -688,6 +793,7 @@ function WorkspaceApp() {
     [
       user,
       agents,
+      projects,
       activeProviderOption,
       selectedModel,
       vaultEntries,
@@ -726,7 +832,10 @@ function WorkspaceApp() {
             }
           } else if (evt.type === 'run_completed' && evt.run) {
             for (const mem of evt.run.newMemories) {
-              await createMemory(user.uid, mem);
+              await createMemory(user.uid, {
+                ...mem,
+                projectId: mem.projectId || evt.run.projectId,
+              });
             }
             for (const sm of evt.run.skillMutations) {
               if (sm.action === 'improve' && sm.existingSkillId) {
@@ -781,6 +890,8 @@ function WorkspaceApp() {
             }
             await saveCompletedAgentRun(user.uid, {
               title: evt.run.title,
+              projectId: evt.run.projectId,
+              threadId: evt.run.threadId,
               agentId: evt.run.agentId,
               agentName: evt.run.agentName,
               prompt: evt.run.prompt,
@@ -1011,7 +1122,10 @@ function WorkspaceApp() {
 
           if (evt.run) {
             for (const mem of evt.run.newMemories) {
-              await createMemory(user.uid, mem);
+              await createMemory(user.uid, {
+                ...mem,
+                projectId: mem.projectId || evt.run.projectId,
+              });
             }
             for (const sm of evt.run.skillMutations) {
               if (sm.action === 'improve' && sm.existingSkillId) {
@@ -1066,6 +1180,7 @@ function WorkspaceApp() {
             }
             await saveCompletedAgentRun(user.uid, {
               title: evt.run.title,
+              projectId: evt.run.projectId,
               agentId: evt.run.agentId,
               agentName: evt.run.agentName,
               prompt: evt.run.prompt,
@@ -1283,6 +1398,48 @@ function WorkspaceApp() {
     showToast(`Updated persistent credential for "${entry.label}".`);
   }
 
+  async function handleRotateVaultEntryEmailLogin(
+    entry: VaultEntry,
+    emailLogin: {
+      email: string;
+      password: string;
+      authMode: 'basic' | 'json_login' | 'saved_only' | 'imap_smtp';
+      loginUrl?: string;
+      imapHost?: string;
+      imapPort?: number;
+      smtpHost?: string;
+      smtpPort?: number;
+      secure?: boolean;
+    }
+  ) {
+    if (!user) return;
+    const encrypted = await authenticatedApiFetch<{
+      ciphertext: string;
+      iv: string;
+      authTag: string;
+      maskedPreview: string;
+      normalizedBaseUrl?: string;
+      accountHandle?: string;
+    }>('/api/vault/encrypt', {
+      method: 'POST',
+      body: {
+        baseUrl: entry.baseUrl || undefined,
+        emailLogin,
+      },
+    });
+    await rotateVaultEntrySecret(user.uid, entry.id, {
+      maskedPreview: encrypted.maskedPreview,
+      ciphertext: encrypted.ciphertext,
+      iv: encrypted.iv,
+      authTag: encrypted.authTag,
+      accountHandle: encrypted.accountHandle || emailLogin.email.trim(),
+      baseUrl: encrypted.normalizedBaseUrl || entry.baseUrl,
+      authMethod: 'email_password',
+      status: 'connected',
+    });
+    showToast(`Updated saved email login for "${entry.label}".`);
+  }
+
   async function handleStopTelegramBridge(bridge: TelegramBridgeConfig) {
     if (!user) return;
     await authenticatedApiFetch('/api/telegram/bridge/stop', { method: 'POST' });
@@ -1296,6 +1453,115 @@ function WorkspaceApp() {
     showToast('Generated new 1-time Telegram pairing code.');
   }
 
+  const activeProject = useMemo(
+    () => (activeProjectId ? projects.find((p) => p.id === activeProjectId) || null : null),
+    [projects, activeProjectId]
+  );
+
+  function handleSelectProject(nextProjectId: string | null) {
+    if (nextProjectId === activeProjectId) return;
+    setActiveProjectId(nextProjectId);
+    if (messages.length > 0 || activeThreadId) {
+      setMessages([]);
+      setActiveThreadId(null);
+    }
+    if (nextProjectId) {
+      const proj = projects.find((p) => p.id === nextProjectId);
+      if (proj?.defaultAgentId && agents.some((a) => a.id === proj.defaultAgentId)) {
+        setSelectedConsoleAgentId(proj.defaultAgentId);
+      }
+    }
+  }
+
+  function handleStartNewThread(projectId?: string | null) {
+    if (projectId !== undefined) {
+      setActiveProjectId(projectId);
+      if (projectId) {
+        const proj = projects.find((p) => p.id === projectId);
+        if (proj?.defaultAgentId && agents.some((a) => a.id === proj.defaultAgentId)) {
+          setSelectedConsoleAgentId(proj.defaultAgentId);
+        }
+      }
+    }
+    setActiveThreadId(null);
+    setMessages([]);
+  }
+
+  function handleLoadThread(thread: ChatThreadGroup) {
+    setActiveThreadId(thread.threadId);
+    setActiveProjectId(thread.projectId);
+    const loadedMessages: ConsoleMessage[] = [];
+    for (const run of thread.runs) {
+      loadedMessages.push({
+        id: `u_${run.id}`,
+        role: 'user',
+        content: run.prompt,
+      });
+      loadedMessages.push({
+        id: `a_${run.id}`,
+        role: 'assistant',
+        content: run.response,
+        agentId: run.agentId,
+        agentName: run.agentName,
+        provider: run.provider,
+        model: run.model,
+        steps: run.steps,
+        memoriesCreated: run.memoriesCreated,
+        skillsCreated: run.skillsCreated,
+        durationMs: run.durationMs,
+      });
+    }
+    setMessages(loadedMessages);
+  }
+
+  async function handleSaveProject(input: {
+    name: string;
+    slug: string;
+    description: string;
+    instructions: string;
+    color: ProjectAccentColor;
+    defaultAgentId?: string;
+    driveFolderId?: string;
+    driveFolderName?: string;
+  }) {
+    if (!user) return;
+    if (editingProject) {
+      await updateProjectWorkspace(user.uid, editingProject.id, input);
+      showToast(`Updated project "${input.name}".`);
+    } else {
+      const newId = await createProjectWorkspace(user.uid, input);
+      setActiveProjectId(newId);
+      setActiveThreadId(null);
+      setMessages([]);
+      if (input.defaultAgentId && agents.some((a) => a.id === input.defaultAgentId)) {
+        setSelectedConsoleAgentId(input.defaultAgentId);
+      }
+      showToast(`Created project workspace "${input.name}".`);
+    }
+  }
+
+  function handleRequestDeleteProject(project: ProjectWorkspace) {
+    if (!user) return;
+    setConfirmRequest({
+      title: `Delete project "${project.name}"?`,
+      description:
+        'Your existing chats, memories, and scheduled tasks will NOT be deleted — they will simply move back to General / Unassigned.',
+      details: [
+        `Project: ${project.name} (${project.slug})`,
+        `Chats in project: ${runs.filter((r) => r.projectId === project.id).length}`,
+      ],
+      confirmLabel: 'Delete Project',
+      tone: 'danger',
+      onConfirm: async () => {
+        await deleteProjectWorkspace(user.uid, project.id);
+        if (activeProjectId === project.id) {
+          setActiveProjectId(null);
+        }
+        showToast(`Deleted project "${project.name}". Chats remain available in General.`);
+      },
+    });
+  }
+
   async function handleRunAgent(params: {
     prompt: string;
     documents?: ConsoleDocumentAttachment[];
@@ -1305,6 +1571,12 @@ function WorkspaceApp() {
   }) {
     if (!user) return;
     setAgentRunning(true);
+
+    const threadId = activeThreadId || generateDocId('thr');
+    if (!activeThreadId) {
+      setActiveThreadId(threadId);
+    }
+    const existingThreadRun = runs.find((r) => (r.threadId || r.id) === threadId);
 
     const rawTrimmed = params.prompt.trim();
     const displayPrompt =
@@ -1351,13 +1623,21 @@ function WorkspaceApp() {
           (targetAgent.vaultEntryId
             ? providerOptions.find((o) => o.vaultEntry?.id === targetAgent.vaultEntryId)
             : undefined) ||
-          providerOptions.find((o) => o.provider === targetAgent.provider) ||
+          (targetAgent.provider
+            ? providerOptions.find((o) => o.provider === targetAgent.provider)
+            : undefined) ||
           activeProviderOption;
-        resolvedOption = agentOpt;
+        resolvedOption = agentOpt || null;
         resolvedModel =
-          agentOpt.provider === targetAgent.provider && targetAgent.model
+          agentOpt && agentOpt.provider === targetAgent.provider && targetAgent.model
             ? targetAgent.model
-            : agentOpt.model;
+            : agentOpt?.model || '';
+      }
+
+      if (!resolvedOption) {
+        throw new Error(
+          'No LLM provider is selected. Connect an LLM provider in Vault (e.g., OpenRouter, OpenAI, Anthropic, or DeepSeek) or pick one from the toolbar.'
+        );
       }
 
       const vaultLlm = resolvedOption.vaultEntry
@@ -1390,6 +1670,7 @@ function WorkspaceApp() {
           category: 'fact' | 'preference' | 'procedure' | 'project' | 'reflection';
           importance: number;
           tags: string[];
+          projectId?: string;
           source: 'agent' | 'workflow';
         }>;
         skillMutations: Array<{
@@ -1418,6 +1699,16 @@ function WorkspaceApp() {
           provider: resolvedOption.provider,
           model: resolvedModel,
           vaultLlm,
+          projectContext: activeProject
+            ? {
+                id: activeProject.id,
+                name: activeProject.name,
+                slug: activeProject.slug,
+                description: activeProject.description,
+                instructions: activeProject.instructions,
+                driveFolderId: activeProject.driveFolderId,
+              }
+            : undefined,
           agentProfile: targetAgent
             ? {
                 id: targetAgent.id,
@@ -1442,6 +1733,7 @@ function WorkspaceApp() {
             category: m.category,
             importance: m.importance,
             tags: m.tags,
+            projectId: m.projectId,
           })),
           skills: skills.map((s) => ({
             id: s.id,
@@ -1456,7 +1748,12 @@ function WorkspaceApp() {
             connectorId: s.connectorId,
           })),
           connectors: vaultEntries
-            .filter((v) => v.category === 'tool' && v.provider !== 'google_workspace')
+            .filter(
+              (v) =>
+                v.category === 'tool' &&
+                v.provider !== 'google_workspace' &&
+                v.provider !== 'telegram'
+            )
             .map((v) => ({
               id: v.id,
               label: v.label,
@@ -1464,6 +1761,7 @@ function WorkspaceApp() {
               category: v.category,
               authMethod: v.authMethod,
               baseUrl: v.baseUrl,
+              accountHandle: v.accountHandle,
               ciphertext: v.ciphertext,
               iv: v.iv,
               authTag: v.authTag,
@@ -1482,7 +1780,11 @@ function WorkspaceApp() {
           enableMemory: effectiveEnableMemory,
           enableSelfImprove: effectiveEnableSelfImprove,
           enableWebConnector: effectiveEnableWeb,
-          driveFolderId: activeDriveConnection?.driveFolderId || driveFolder?.id || profile?.driveFolderId,
+          driveFolderId:
+            activeProject?.driveFolderId ||
+            activeDriveConnection?.driveFolderId ||
+            driveFolder?.id ||
+            profile?.driveFolderId,
           googleWorkspaceConnections:
             !targetAgent || targetAgent.workspaceEnabled
               ? activeWorkspaceConnections.map((c) => ({
@@ -1498,9 +1800,12 @@ function WorkspaceApp() {
         },
       });
 
-      // Persist agent-created memories in Firestore
+      // Persist agent-created memories in Firestore (auto-tagged with active project if set)
       for (const mem of result.newMemories) {
-        await createMemory(user.uid, mem);
+        await createMemory(user.uid, {
+          ...mem,
+          projectId: mem.projectId || activeProject?.id,
+        });
       }
 
       // Persist agent-created or self-improved skills in Firestore
@@ -1557,19 +1862,23 @@ function WorkspaceApp() {
         await incrementAgentRunCount(user.uid, targetAgent.id, targetAgent.runCount);
       }
 
-      // Auto-name run based on the thread's original subject
+      // Auto-name run based on the thread's original subject (preserving custom thread title if continuing)
       const originalSubjectPrompt = nextThread.find((m) => m.role === 'user')?.content || displayPrompt;
-      const autoTitle = deriveRunSubjectTitle(
-        originalSubjectPrompt,
-        params.documents?.map((d) => d.name)
-      );
+      const autoTitle =
+        existingThreadRun?.title ||
+        deriveRunSubjectTitle(
+          originalSubjectPrompt,
+          params.documents?.map((d) => d.name)
+        );
 
-      // Persist immutable AgentRun trace (with auto-derived editable title)
+      // Persist immutable AgentRun trace (with threadId, projectId, and auto-derived editable title)
       const attachmentSummary = params.documents?.length
         ? `\n\n[Attached: ${params.documents.map((d) => d.name).join(', ')}]`
         : '';
       await saveCompletedAgentRun(user.uid, {
         title: autoTitle,
+        projectId: activeProject?.id,
+        threadId,
         agentId: targetAgent?.id,
         agentName: targetAgent ? `${targetAgent.name} (@${targetAgent.handle})` : undefined,
         prompt: `${displayPrompt}${attachmentSummary}`.slice(0, 10000),
@@ -1838,7 +2147,7 @@ function WorkspaceApp() {
 
           <div className="flex items-center gap-3 shrink-0">
             <span className="hidden md:inline text-xs font-mono text-slate-500 dark:text-slate-400 whitespace-nowrap">
-              {activeProviderOption.provider} / {selectedModel}
+              {activeProviderOption ? `${activeProviderOption.provider} / ${selectedModel}` : 'No default LLM'}
             </span>
             <button
               type="button"
@@ -1899,9 +2208,63 @@ function WorkspaceApp() {
               providerOptions={providerOptions}
               selectedOptionId={selectedOptionId}
               selectedModel={selectedModel}
-              onSelectProviderOption={(optId, model) => {
-                setSelectedOptionId(optId);
-                setSelectedModel(model);
+              onSelectProviderOption={handleSelectProviderOption}
+              projects={projects}
+              activeProjectId={activeProjectId}
+              activeThreadId={activeThreadId}
+              onSelectProject={handleSelectProject}
+              onOpenNewProject={() => {
+                setEditingProject(null);
+                setProjectModalOpen(true);
+              }}
+              onOpenEditProject={(proj) => {
+                setEditingProject(proj);
+                setProjectModalOpen(true);
+              }}
+              onStartNewThread={handleStartNewThread}
+              onLoadThread={handleLoadThread}
+              onMoveThreadToProject={async (thread, targetProjectId) => {
+                const runIds = thread.runs.map((r) => r.id);
+                await moveThreadRunsToProject(user.uid, runIds, targetProjectId || '');
+                if (activeThreadId === thread.threadId) {
+                  setActiveProjectId(targetProjectId);
+                }
+                const targetName = targetProjectId
+                  ? projects.find((p) => p.id === targetProjectId)?.name || 'project'
+                  : 'General / Unassigned';
+                showToast(`Moved "${thread.title}" to ${targetName}.`);
+              }}
+              onBulkMoveUnassignedToProject={async (targetProjectId) => {
+                const validProjectIds = projects.map((p) => p.id);
+                const movedCount = await bulkAssignUnassignedRunsToProject(
+                  user.uid,
+                  targetProjectId,
+                  validProjectIds
+                );
+                if (activeThreadId && !activeProjectId) {
+                  setActiveProjectId(targetProjectId);
+                }
+                const targetName =
+                  projects.find((p) => p.id === targetProjectId)?.name || 'project';
+                showToast(
+                  movedCount > 0
+                    ? `Assigned ${movedCount} existing chat${movedCount === 1 ? '' : 's'} to ${targetName}.`
+                    : `No unassigned chats left to move.`
+                );
+                return movedCount;
+              }}
+              onRenameThread={async (thread, title) => {
+                const runIds = thread.runs.map((r) => r.id);
+                await renameThreadRuns(user.uid, runIds, title);
+                showToast(`Renamed chat to "${title}".`);
+              }}
+              onDeleteThread={(thread) => {
+                const runIds = thread.runs.map((r) => r.id);
+                if (activeThreadId === thread.threadId) {
+                  setActiveThreadId(null);
+                  setMessages([]);
+                }
+                void deleteThreadRuns(user.uid, runIds);
               }}
               agents={agents}
               selectedAgentId={selectedConsoleAgentId}
@@ -1921,7 +2284,6 @@ function WorkspaceApp() {
                 if (!activeDriveConnection) throw new Error('Google Drive is not connected.');
                 return readDriveFileContent(activeDriveConnection.accessToken, file.id);
               }}
-              onClearConversation={() => setMessages([])}
               onConfirmDriveAction={(act) =>
                 requestDriveWriteConfirmation({
                   fileName: act.fileName,
@@ -1933,11 +2295,6 @@ function WorkspaceApp() {
                 })
               }
               onConfirmWorkspaceAction={requestWorkspaceActionConfirmation}
-              onRenameRun={async (runId, title) => {
-                await renameAgentRun(user.uid, runId, title);
-                showToast(`Renamed run to "${title}".`);
-              }}
-              onDeleteRun={(runId) => void deleteAgentRun(user.uid, runId)}
               onOpenVault={() => setActiveSection('vault')}
             />
           )}
@@ -1991,6 +2348,7 @@ function WorkspaceApp() {
           {activeSection === 'scheduler' && (
             <SchedulerView
               tasks={scheduledTasks}
+              projects={projects}
               agents={agents}
               workflows={workflows}
               runtimeStatus={schedulerRuntimeStatus}
@@ -2106,6 +2464,7 @@ function WorkspaceApp() {
           {activeSection === 'memory' && (
             <MemoryView
               memories={memories}
+              projects={projects}
               driveConnected={Boolean(activeDriveConnection)}
               onCreateMemory={(input) => createMemory(user.uid, input)}
               onUpdateMemory={(memId, updates) => updateMemory(user.uid, memId, updates)}
@@ -2127,11 +2486,42 @@ function WorkspaceApp() {
               telegramRuntimeStatus={telegramRuntimeStatus}
               telegramAutoResumeError={telegramAutoResumeError}
               initialTab={vaultInitialTab}
+              defaultLlmOptionId={selectedOptionId}
+              onSetDefaultLlm={(optId, model) => {
+                handleSelectProviderOption(optId, model);
+                const label = providerOptions.find((o) => o.id === optId)?.label || 'provider';
+                showToast(`Set "${label}" as default LLM provider.`);
+              }}
               onReconnectDrive={() => void handleSignIn()}
               onAddGoogleWorkspaceConnection={handleAddGoogleWorkspaceConnection}
               onReconnectGoogleWorkspaceEntry={handleReconnectGoogleWorkspaceEntry}
-              onCreateVaultEntry={(input) => createVaultEntry(user.uid, input)}
+              onCreateVaultEntry={async (input) => {
+                const newId = await createVaultEntry(user.uid, input);
+                if (
+                  input.category === 'llm' &&
+                  (!selectedOptionId || selectedOptionId === 'builtin_gemini')
+                ) {
+                  const catalogMatch = LLM_PROVIDER_CATALOG.find(
+                    (c) => c.provider === input.provider
+                  );
+                  const nextModel =
+                    input.defaultModel || catalogMatch?.defaultModel || 'default';
+                  setSelectedOptionId(newId);
+                  setSelectedModel(nextModel);
+                  try {
+                    window.localStorage.setItem('loom_default_llm_option_id', newId);
+                  } catch {
+                    // Ignore storage errors
+                  }
+                  void updateUserProfileSettings(user.uid, {
+                    defaultProvider: input.provider,
+                    defaultModel: nextModel,
+                  }).catch(() => {});
+                }
+                return newId;
+              }}
               onRotateVaultEntrySecret={handleRotateVaultEntrySecret}
+              onRotateVaultEntryEmailLogin={handleRotateVaultEntryEmailLogin}
               onUpdateVaultStatus={(entryId, status) => updateVaultStatus(user.uid, entryId, status)}
               onRequestDeleteVaultEntry={(entry) =>
                 setConfirmRequest({
@@ -2151,8 +2541,13 @@ function WorkspaceApp() {
                       setWorkspaceTokenVersion((v) => v + 1);
                     }
                     if (selectedOptionId === entry.id) {
-                      setSelectedOptionId('builtin_gemini');
-                      setSelectedModel('gemini-4-hydrogen');
+                      const nextVaultLlm = providerOptions.find(
+                        (o) => !o.isBuiltIn && o.id !== entry.id
+                      );
+                      handleSelectProviderOption(
+                        nextVaultLlm?.id || '',
+                        nextVaultLlm?.model || ''
+                      );
                     }
                     showToast(`Removed "${entry.label}" from Connector Vault.`);
                   },
@@ -2243,6 +2638,18 @@ function WorkspaceApp() {
           )}
         </main>
       </div>
+
+      <ProjectModal
+        open={projectModalOpen}
+        editingProject={editingProject}
+        agents={agents}
+        onClose={() => {
+          setProjectModalOpen(false);
+          setEditingProject(null);
+        }}
+        onSave={handleSaveProject}
+        onDelete={handleRequestDeleteProject}
+      />
 
       <ConfirmActionModal
         request={confirmRequest}

@@ -4,6 +4,8 @@ import {
   Globe,
   KeyRound,
   Lock,
+  Mail,
+  MessageSquare,
   Plus,
   RefreshCw,
   ShieldAlert,
@@ -11,11 +13,12 @@ import {
   UserPlus,
   X,
 } from 'lucide-react';
-import { MessageSquare } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { authenticatedApiFetch } from '../lib/apiClient';
 import {
   type AgentProfile,
+  EMAIL_PROVIDER_PRESETS,
+  type EmailLoginAuthMode,
   GOOGLE_WORKSPACE_SERVICE_OPTIONS,
   type GoogleWorkspaceRuntimeConnection,
   type GoogleWorkspaceServiceId,
@@ -43,6 +46,8 @@ interface VaultViewProps {
   telegramRuntimeStatus: TelegramBridgeRuntimeStatus | null;
   telegramAutoResumeError?: string | null;
   initialTab?: 'llm' | 'tool' | 'telegram';
+  defaultLlmOptionId: string;
+  onSetDefaultLlm: (optionId: string, model: string) => void;
   onReconnectDrive: () => void;
   onAddGoogleWorkspaceConnection: (params: {
     label: string;
@@ -65,6 +70,20 @@ interface VaultViewProps {
     scopes?: string[];
   }) => Promise<string>;
   onRotateVaultEntrySecret: (entry: VaultEntry, newSecret: string) => Promise<void>;
+  onRotateVaultEntryEmailLogin: (
+    entry: VaultEntry,
+    emailLogin: {
+      email: string;
+      password: string;
+      authMode: EmailLoginAuthMode;
+      loginUrl?: string;
+      imapHost?: string;
+      imapPort?: number;
+      smtpHost?: string;
+      smtpPort?: number;
+      secure?: boolean;
+    }
+  ) => Promise<void>;
   onUpdateVaultStatus: (entryId: string, status: VaultStatus) => Promise<void>;
   onRequestDeleteVaultEntry: (entry: VaultEntry) => void;
   onLinkTelegramBot: (params: {
@@ -122,11 +141,14 @@ export function VaultView({
   telegramRuntimeStatus,
   telegramAutoResumeError,
   initialTab,
+  defaultLlmOptionId,
+  onSetDefaultLlm,
   onReconnectDrive,
   onAddGoogleWorkspaceConnection,
   onReconnectGoogleWorkspaceEntry,
   onCreateVaultEntry,
   onRotateVaultEntrySecret,
+  onRotateVaultEntryEmailLogin,
   onUpdateVaultStatus,
   onRequestDeleteVaultEntry,
   onLinkTelegramBot,
@@ -141,6 +163,13 @@ export function VaultView({
   const [oauthProviders, setOauthProviders] = useState<Record<string, OAuthProviderMeta>>({});
   const [rotatingEntryId, setRotatingEntryId] = useState<string | null>(null);
   const [rotatingSecretInput, setRotatingSecretInput] = useState('');
+  const [rotatingEmailInput, setRotatingEmailInput] = useState('');
+  const [rotatingPasswordInput, setRotatingPasswordInput] = useState('');
+  const [rotatingEmailMode, setRotatingEmailMode] = useState<EmailLoginAuthMode>('saved_only');
+  const [rotatingImapHost, setRotatingImapHost] = useState('imap.gmail.com');
+  const [rotatingImapPort, setRotatingImapPort] = useState('993');
+  const [rotatingSmtpHost, setRotatingSmtpHost] = useState('smtp.gmail.com');
+  const [rotatingSmtpPort, setRotatingSmtpPort] = useState('465');
   const [rotatingBusy, setRotatingBusy] = useState(false);
 
   useEffect(() => {
@@ -177,6 +206,16 @@ export function VaultView({
   const [publicNoAuth, setPublicNoAuth] = useState(false);
   const [secretValue, setSecretValue] = useState('');
   const [accountHandle, setAccountHandle] = useState('');
+  const [loginEmail, setLoginEmail] = useState('');
+  const [loginPassword, setLoginPassword] = useState('');
+  const [emailAuthMode, setEmailAuthMode] = useState<EmailLoginAuthMode>('saved_only');
+  const [emailLoginUrl, setEmailLoginUrl] = useState('');
+  const [emailPresetId, setEmailPresetId] = useState('gmail');
+  const [imapHost, setImapHost] = useState('imap.gmail.com');
+  const [imapPort, setImapPort] = useState('993');
+  const [smtpHost, setSmtpHost] = useState('smtp.gmail.com');
+  const [smtpPort, setSmtpPort] = useState('465');
+  const [smtpSecure, setSmtpSecure] = useState(true);
   const [saving, setSaving] = useState(false);
 
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -246,6 +285,17 @@ export function VaultView({
     }
   }
 
+  function applyEmailPreset(presetId: string) {
+    setEmailPresetId(presetId);
+    const preset = EMAIL_PROVIDER_PRESETS.find((p) => p.id === presetId);
+    if (!preset) return;
+    if (preset.imapHost) setImapHost(preset.imapHost);
+    setImapPort(String(preset.imapPort));
+    if (preset.smtpHost) setSmtpHost(preset.smtpHost);
+    setSmtpPort(String(preset.smtpPort));
+    setSmtpSecure(preset.secure);
+  }
+
   function openManualConnect(spec: {
     provider: string;
     name: string;
@@ -253,6 +303,7 @@ export function VaultView({
     baseUrl: string;
     defaultModel?: string;
     helperText: string;
+    initialAuthMethod?: VaultAuthMethod;
   }) {
     setConnectingSpec({
       provider: spec.provider,
@@ -262,13 +313,27 @@ export function VaultView({
       defaultModel: spec.defaultModel || '',
       helperText: spec.helperText,
     });
+    const nextAuth: VaultAuthMethod =
+      spec.initialAuthMethod ||
+      (spec.provider === 'email_account' || spec.provider === 'app_login' ? 'email_password' : 'api_key');
     setLabel(spec.name);
     setBaseUrl(spec.baseUrl);
     setDefaultModel(spec.defaultModel || '');
-    setAuthMethod('api_key');
+    setAuthMethod(nextAuth);
     setPublicNoAuth(false);
     setSecretValue('');
     setAccountHandle('');
+    setLoginEmail('');
+    setLoginPassword('');
+    setEmailLoginUrl('');
+    if (spec.provider === 'email_account') {
+      setEmailAuthMode('imap_smtp');
+      applyEmailPreset('gmail');
+    } else if (spec.provider === 'web_http' || spec.provider === 'custom_api') {
+      setEmailAuthMode('basic');
+    } else {
+      setEmailAuthMode('saved_only');
+    }
     setError(null);
   }
 
@@ -292,12 +357,80 @@ export function VaultView({
 
   async function handleSaveCredential(e: React.FormEvent) {
     e.preventDefault();
-    const effectiveSecret =
-      connectingSpec?.provider === 'web_http' && publicNoAuth ? '__NO_AUTH_PUBLIC__' : secretValue.trim();
-    if (!connectingSpec || !effectiveSecret || saving) return;
+    if (!connectingSpec || saving) return;
+
+    const isEmailLogin = authMethod === 'email_password' || connectingSpec.provider === 'email_account';
+    const isImapEmail = connectingSpec.provider === 'email_account';
+
+    if (isEmailLogin) {
+      if (!loginEmail.trim() || !loginPassword.trim()) {
+        setError('Please enter both your login email address and password.');
+        return;
+      }
+    } else {
+      const effectiveSecret =
+        connectingSpec.provider === 'web_http' && publicNoAuth ? '__NO_AUTH_PUBLIC__' : secretValue.trim();
+      if (!effectiveSecret) return;
+    }
+
     setSaving(true);
     setError(null);
     try {
+      if (isEmailLogin) {
+        const effectiveMode: EmailLoginAuthMode = isImapEmail ? 'imap_smtp' : emailAuthMode;
+        const encrypted = await authenticatedApiFetch<{
+          ciphertext: string;
+          iv: string;
+          authTag: string;
+          maskedPreview: string;
+          normalizedBaseUrl?: string;
+          accountHandle?: string;
+        }>('/api/vault/encrypt', {
+          method: 'POST',
+          body: {
+            baseUrl: isImapEmail ? undefined : baseUrl.trim(),
+            emailLogin: {
+              email: loginEmail.trim(),
+              password: loginPassword,
+              authMode: effectiveMode,
+              loginUrl: effectiveMode === 'json_login' && emailLoginUrl.trim() ? emailLoginUrl.trim() : undefined,
+              imapHost: isImapEmail ? imapHost.trim() : undefined,
+              imapPort: isImapEmail ? Number(imapPort) || 993 : undefined,
+              smtpHost: isImapEmail ? smtpHost.trim() : undefined,
+              smtpPort: isImapEmail ? Number(smtpPort) || 465 : undefined,
+              secure: isImapEmail ? smtpSecure : undefined,
+            },
+          },
+        });
+
+        await onCreateVaultEntry({
+          label: label.trim() || connectingSpec.name,
+          provider: connectingSpec.provider,
+          category: connectingSpec.category,
+          authMethod: 'email_password',
+          baseUrl: encrypted.normalizedBaseUrl || baseUrl.trim(),
+          defaultModel: defaultModel.trim(),
+          maskedPreview: encrypted.maskedPreview,
+          ciphertext: encrypted.ciphertext,
+          iv: encrypted.iv,
+          authTag: encrypted.authTag,
+          status: 'connected',
+          accountHandle: encrypted.accountHandle || loginEmail.trim(),
+        });
+
+        setLoginEmail('');
+        setLoginPassword('');
+        setEmailLoginUrl('');
+        setConnectingSpec(null);
+        setOauthStatus(
+          `Saved "${label.trim() || connectingSpec.name}" (${loginEmail.trim()}) encrypted in Vault for future access.`
+        );
+        return;
+      }
+
+      const effectiveSecret =
+        connectingSpec.provider === 'web_http' && publicNoAuth ? '__NO_AUTH_PUBLIC__' : secretValue.trim();
+
       const encrypted = await authenticatedApiFetch<{
         ciphertext: string;
         iv: string;
@@ -379,6 +512,7 @@ export function VaultView({
           body: {
             provider: entry.provider,
             category: entry.category,
+            authMethod: entry.authMethod,
             baseUrl: entry.baseUrl,
             defaultModel: entry.defaultModel,
             ciphertext: entry.ciphertext,
@@ -408,7 +542,7 @@ export function VaultView({
               Connector &amp; Login Vault
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400 max-w-2xl leading-relaxed">
-              Connect LLMs, built-in Web/HTTP browsing, multiple Google Workspace accounts, and external API tools. Vault secrets are encrypted server-side with AES-256-GCM bound to your user ID; Google Workspace access tokens stay strictly in memory.
+              Connect LLMs, persistent Email Accounts (IMAP/SMTP), saved Email &amp; Password app logins, Google Workspace accounts, and external API tools. Vault secrets and saved passwords are encrypted server-side with AES-256-GCM bound to your account for future access.
             </p>
           </div>
 
@@ -467,15 +601,18 @@ export function VaultView({
           <div className="p-4 rounded-lg border border-slate-200 dark:border-slate-800 flex items-center justify-between gap-3">
             <div className="space-y-0.5">
               <p className="text-sm font-semibold text-slate-900 dark:text-slate-100">
-                Google Gemini (Built-in Engine)
+                Google Gemini (Optional Built-in)
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400 font-mono">
-                gemini-4-hydrogen · {builtInGeminiReady ? 'Active server-side' : 'Configure secret'}
+                {defaultLlmOptionId === 'builtin_gemini'
+                  ? 'Currently selected manually · Not default'
+                  : builtInGeminiReady
+                    ? 'Optional fallback · Only used if manually selected'
+                    : 'Optional · Not active'}
               </p>
             </div>
-            <span className="text-xs font-medium text-emerald-700 dark:text-emerald-400 inline-flex items-center gap-1 whitespace-nowrap">
-              <CheckCircle2 className="w-3.5 h-3.5" />
-              <span>Ready</span>
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400 inline-flex items-center gap-1 whitespace-nowrap">
+              <span>Optional</span>
             </span>
           </div>
 
@@ -720,7 +857,7 @@ export function VaultView({
         </div>
       )}
 
-      {/* Manual / Token Credential Form */}
+      {/* Manual / Token / Email Login Credential Form */}
       {connectingSpec && (
         <form
           onSubmit={handleSaveCredential}
@@ -756,6 +893,11 @@ export function VaultView({
                 maxLength={100}
                 value={label}
                 onChange={(e) => setLabel(e.target.value)}
+                placeholder={
+                  connectingSpec.provider === 'email_account'
+                    ? 'e.g. Work Email, Sales Inbox'
+                    : 'e.g. CRM Portal, Staging App'
+                }
                 className="w-full h-9 px-3 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
               />
             </div>
@@ -765,10 +907,14 @@ export function VaultView({
                 Credential Type
               </label>
               <select
-                value={authMethod}
+                value={connectingSpec.provider === 'email_account' ? 'email_password' : authMethod}
+                disabled={connectingSpec.provider === 'email_account'}
                 onChange={(e) => setAuthMethod(e.target.value as VaultAuthMethod)}
-                className="w-full h-9 px-3 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                className="w-full h-9 px-3 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950 disabled:opacity-70"
               >
+                {connectingSpec.category === 'tool' && (
+                  <option value="email_password">Email &amp; Password Login (Saved)</option>
+                )}
                 <option value="api_key">API Key / Personal Access Token</option>
                 <option value="session_token">Account Session / Bearer Token</option>
                 <option value="webhook">Webhook Secret / Token</option>
@@ -776,84 +922,294 @@ export function VaultView({
             </div>
           </div>
 
-          <div className="grid sm:grid-cols-2 gap-4">
-            <div className="space-y-1">
-              <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                HTTPS Base Endpoint
-              </label>
-              <input
-                type="url"
-                required
-                value={baseUrl}
-                onChange={(e) => setBaseUrl(e.target.value)}
-                placeholder="https://api.example.com/v1"
-                className="w-full h-9 px-3 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-              />
-            </div>
-
-            {connectingSpec.category === 'llm' ? (
-              <div className="space-y-1">
+          {connectingSpec.provider === 'email_account' ? (
+            <>
+              <div className="space-y-1.5">
                 <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Default Model
+                  Email Provider Preset
                 </label>
-                <input
-                  type="text"
-                  required
-                  value={defaultModel}
-                  onChange={(e) => setDefaultModel(e.target.value)}
-                  placeholder="deepseek-chat"
-                  className="w-full h-9 px-3 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                />
+                <div className="flex flex-wrap gap-1.5">
+                  {EMAIL_PROVIDER_PRESETS.map((preset) => (
+                    <button
+                      key={preset.id}
+                      type="button"
+                      onClick={() => applyEmailPreset(preset.id)}
+                      className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors ${
+                        emailPresetId === preset.id
+                          ? 'border-blue-600 bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300 dark:border-blue-500'
+                          : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      {preset.label}
+                    </button>
+                  ))}
+                </div>
+                {(() => {
+                  const activePreset = EMAIL_PROVIDER_PRESETS.find((p) => p.id === emailPresetId);
+                  return activePreset ? (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {activePreset.hint}
+                    </p>
+                  ) : null;
+                })()}
               </div>
-            ) : (
-              <div className="space-y-1">
-                <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                  Account Handle / Workspace Note (optional)
+
+              <div className="grid sm:grid-cols-2 gap-4">
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Email Address
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    maxLength={120}
+                    autoComplete="username"
+                    value={loginEmail}
+                    onChange={(e) => setLoginEmail(e.target.value)}
+                    placeholder="you@company.com"
+                    className="w-full h-9 px-3 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Password / App Password (Encrypted AES-256-GCM)
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    autoComplete="new-password"
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="Enter email password or 16-char app password"
+                    className="w-full h-9 px-3 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                </div>
+              </div>
+
+              <div className="grid sm:grid-cols-4 gap-3">
+                <div className="sm:col-span-3 space-y-1">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    IMAP Server Host (for reading &amp; searching inbox)
+                  </label>
+                  <input
+                    type="text"
+                    required
+                    value={imapHost}
+                    onChange={(e) => setImapHost(e.target.value)}
+                    placeholder="imap.gmail.com"
+                    className="w-full h-9 px-3 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    IMAP Port
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={imapPort}
+                    onChange={(e) => setImapPort(e.target.value)}
+                    className="w-full h-9 px-3 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                </div>
+              </div>
+
+              <div className="grid sm:grid-cols-4 gap-3">
+                <div className="sm:col-span-3 space-y-1">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    SMTP Server Host (optional, for sending emails)
+                  </label>
+                  <input
+                    type="text"
+                    value={smtpHost}
+                    onChange={(e) => setSmtpHost(e.target.value)}
+                    placeholder="smtp.gmail.com"
+                    className="w-full h-9 px-3 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                </div>
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    SMTP Port
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={65535}
+                    value={smtpPort}
+                    onChange={(e) => {
+                      setSmtpPort(e.target.value);
+                      setSmtpSecure(Number(e.target.value) === 465);
+                    }}
+                    className="w-full h-9 px-3 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                </div>
+              </div>
+            </>
+          ) : authMethod === 'email_password' ? (
+            <>
+              <div className="grid sm:grid-cols-2 gap-4">
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    App / Service HTTPS URL
+                  </label>
+                  <input
+                    type="url"
+                    required
+                    value={baseUrl}
+                    onChange={(e) => setBaseUrl(e.target.value)}
+                    placeholder="https://app.example.com"
+                    className="w-full h-9 px-3 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    How Loom Uses This Login
+                  </label>
+                  <select
+                    value={emailAuthMode}
+                    onChange={(e) => setEmailAuthMode(e.target.value as EmailLoginAuthMode)}
+                    className="w-full h-9 px-3 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  >
+                    <option value="saved_only">Saved Login Credentials (for future access)</option>
+                    <option value="basic">HTTP Basic Auth (email:password header)</option>
+                    <option value="json_login">JSON Login Endpoint (POST email &amp; password)</option>
+                  </select>
+                </div>
+              </div>
+
+              {emailAuthMode === 'json_login' && (
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Login API Endpoint (same HTTPS domain, optional if same as URL above)
+                  </label>
+                  <input
+                    type="url"
+                    value={emailLoginUrl}
+                    onChange={(e) => setEmailLoginUrl(e.target.value)}
+                    placeholder="https://app.example.com/api/auth/login"
+                    className="w-full h-9 px-3 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                </div>
+              )}
+
+              <div className="grid sm:grid-cols-2 gap-4">
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Login Email Address
+                  </label>
+                  <input
+                    type="email"
+                    required
+                    maxLength={120}
+                    autoComplete="username"
+                    value={loginEmail}
+                    onChange={(e) => setLoginEmail(e.target.value)}
+                    placeholder="you@company.com"
+                    className="w-full h-9 px-3 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                </div>
+
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    Password (Encrypted server-side with AES-256-GCM)
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    autoComplete="new-password"
+                    value={loginPassword}
+                    onChange={(e) => setLoginPassword(e.target.value)}
+                    placeholder="Enter account password..."
+                    className="w-full h-9 px-3 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="grid sm:grid-cols-2 gap-4">
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    HTTPS Base Endpoint
+                  </label>
+                  <input
+                    type="url"
+                    required
+                    value={baseUrl}
+                    onChange={(e) => setBaseUrl(e.target.value)}
+                    placeholder="https://api.example.com/v1"
+                    className="w-full h-9 px-3 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                </div>
+
+                {connectingSpec.category === 'llm' ? (
+                  <div className="space-y-1">
+                    <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Default Model
+                    </label>
+                    <input
+                      type="text"
+                      required
+                      value={defaultModel}
+                      onChange={(e) => setDefaultModel(e.target.value)}
+                      placeholder="deepseek-chat"
+                      className="w-full h-9 px-3 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                    />
+                  </div>
+                ) : (
+                  <div className="space-y-1">
+                    <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                      Account Email / Handle (optional)
+                    </label>
+                    <input
+                      type="text"
+                      value={accountHandle}
+                      onChange={(e) => setAccountHandle(e.target.value)}
+                      placeholder="you@company.com or @org"
+                      className="w-full h-9 px-3 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                    />
+                  </div>
+                )}
+              </div>
+
+              {connectingSpec.provider === 'web_http' && (
+                <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={publicNoAuth}
+                    onChange={(e) => setPublicNoAuth(e.target.checked)}
+                    className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  <span>Public HTTPS endpoint (no authentication token required)</span>
                 </label>
-                <input
-                  type="text"
-                  value={accountHandle}
-                  onChange={(e) => setAccountHandle(e.target.value)}
-                  placeholder="@engineering-org"
-                  className="w-full h-9 px-3 text-sm rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                />
-              </div>
-            )}
-          </div>
+              )}
 
-          {connectingSpec.provider === 'web_http' && (
-            <label className="inline-flex items-center gap-2 text-xs text-slate-700 dark:text-slate-300 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={publicNoAuth}
-                onChange={(e) => setPublicNoAuth(e.target.checked)}
-                className="rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-              />
-              <span>Public HTTPS endpoint (no authentication token required)</span>
-            </label>
-          )}
-
-          {!publicNoAuth && (
-            <div className="space-y-1">
-              <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
-                {connectingSpec.provider === 'brave_search'
-                  ? 'Brave Search Subscription Token (sent as X-Subscription-Token, encrypted AES-256-GCM)'
-                  : 'API Key or Token (Encrypted server-side with AES-256-GCM)'}
-              </label>
-              <input
-                type="password"
-                required={!publicNoAuth}
-                autoComplete="off"
-                value={secretValue}
-                onChange={(e) => setSecretValue(e.target.value)}
-                placeholder={
-                  connectingSpec.provider === 'brave_search'
-                    ? 'Paste your Brave Search X-Subscription-Token...'
-                    : 'Paste key or bearer token...'
-                }
-                className="w-full h-9 px-3 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-              />
-            </div>
+              {!publicNoAuth && (
+                <div className="space-y-1">
+                  <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                    {connectingSpec.provider === 'brave_search'
+                      ? 'Brave Search Subscription Token (sent as X-Subscription-Token, encrypted AES-256-GCM)'
+                      : 'API Key or Token (Encrypted server-side with AES-256-GCM)'}
+                  </label>
+                  <input
+                    type="password"
+                    required={!publicNoAuth}
+                    autoComplete="off"
+                    value={secretValue}
+                    onChange={(e) => setSecretValue(e.target.value)}
+                    placeholder={
+                      connectingSpec.provider === 'brave_search'
+                        ? 'Paste your Brave Search X-Subscription-Token...'
+                        : 'Paste key or bearer token...'
+                    }
+                    className="w-full h-9 px-3 text-sm font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                  />
+                </div>
+              )}
+            </>
           )}
 
           <div className="flex items-center justify-end gap-2.5 pt-2">
@@ -870,7 +1226,13 @@ export function VaultView({
               className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-medium rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
             >
               <Lock className="w-3.5 h-3.5" />
-              <span>{saving ? 'Encrypting...' : 'Encrypt & Save to Vault'}</span>
+              <span>
+                {saving
+                  ? 'Encrypting...'
+                  : authMethod === 'email_password' || connectingSpec.provider === 'email_account'
+                    ? 'Save Encrypted Email Login'
+                    : 'Encrypt & Save to Vault'}
+              </span>
             </button>
           </div>
         </form>
@@ -912,6 +1274,8 @@ export function VaultView({
             {(tab === 'llm' ? LLM_PROVIDER_CATALOG : TOOL_CONNECTOR_CATALOG).map((item) => {
               const oauthMeta = oauthProviders[item.provider];
               const canOneClickOAuth = item.supportsOAuthLogin && (item.provider === 'openrouter' || oauthMeta?.oauthReady);
+              const supportsEmail = 'supportsEmailLogin' in item && Boolean(item.supportsEmailLogin);
+              const isEmailPrimary = item.provider === 'email_account' || item.provider === 'app_login';
               return (
                 <div
                   key={item.provider}
@@ -924,7 +1288,7 @@ export function VaultView({
                     <p className="text-xs text-slate-500 dark:text-slate-400">{item.helperText}</p>
                   </div>
 
-                  <div className="flex items-center gap-2 shrink-0">
+                  <div className="flex flex-wrap items-center gap-2 shrink-0">
                     {item.supportsOAuthLogin && (
                       <button
                         type="button"
@@ -940,23 +1304,51 @@ export function VaultView({
                       </button>
                     )}
 
-                    <button
-                      type="button"
-                      onClick={() =>
-                        openManualConnect({
-                          provider: item.provider,
-                          name: item.name,
-                          category: item.category,
-                          baseUrl: item.baseUrl,
-                          defaultModel: 'defaultModel' in item ? item.defaultModel : '',
-                          helperText: item.helperText,
-                        })
-                      }
-                      className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
-                    >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>{item.provider === 'web_http' ? 'Add HTTP Preset' : 'API Key / Token'}</span>
-                    </button>
+                    {supportsEmail && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openManualConnect({
+                            provider: item.provider,
+                            name: item.name,
+                            category: item.category,
+                            baseUrl: item.baseUrl,
+                            defaultModel: 'defaultModel' in item ? String(item.defaultModel || '') : '',
+                            helperText: item.helperText,
+                            initialAuthMethod: 'email_password',
+                          })
+                        }
+                        className={`inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
+                          isEmailPrimary
+                            ? 'bg-blue-600 text-white hover:bg-blue-700'
+                            : 'border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800'
+                        }`}
+                      >
+                        <Mail className="w-3.5 h-3.5" />
+                        <span>{isEmailPrimary ? 'Save Email Login' : 'Email Login'}</span>
+                      </button>
+                    )}
+
+                    {!isEmailPrimary && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openManualConnect({
+                            provider: item.provider,
+                            name: item.name,
+                            category: item.category,
+                            baseUrl: item.baseUrl,
+                            defaultModel: 'defaultModel' in item ? String(item.defaultModel || '') : '',
+                            helperText: item.helperText,
+                            initialAuthMethod: 'api_key',
+                          })
+                        }
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg border border-slate-300 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap"
+                      >
+                        <Plus className="w-3.5 h-3.5" />
+                        <span>{item.provider === 'web_http' ? 'Add HTTP Preset' : 'API Key / Token'}</span>
+                      </button>
+                    )}
                   </div>
                 </div>
               );
@@ -985,7 +1377,7 @@ export function VaultView({
               No custom providers or external API credentials stored yet
             </p>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Built-in Gemini and Web/HTTP browsing work immediately. Save OpenRouter, DeepSeek, Brave Search, GitHub, or HTTP API presets above.
+              Connect OpenRouter, DeepSeek, OpenAI, Anthropic, Groq, or xAI above to set your default LLM provider.
             </p>
           </div>
         ) : (
@@ -1007,75 +1399,203 @@ export function VaultView({
                   return (
                     <tr key={entry.id} className="hover:bg-slate-50 dark:hover:bg-slate-800/40 align-top">
                       <td className="py-3 px-5">
-                        <p className="font-medium text-slate-900 dark:text-slate-100">
-                          {entry.label}
-                        </p>
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <p className="font-medium text-slate-900 dark:text-slate-100">
+                            {entry.label}
+                          </p>
+                          {entry.category === 'llm' && defaultLlmOptionId === entry.id && (
+                            <span className="px-1.5 py-0.5 text-[10px] font-semibold uppercase tracking-wide rounded bg-blue-50 text-blue-700 dark:bg-blue-950/60 dark:text-blue-300 border border-blue-200 dark:border-blue-800">
+                              Default
+                            </span>
+                          )}
+                        </div>
                         <p className="text-[11px] font-mono text-slate-500">
                           {entry.category} · {entry.defaultModel || entry.baseUrl}
                         </p>
                         {isRotatingThis && (
-                          <form
-                            onSubmit={async (e) => {
-                              e.preventDefault();
-                              if (!rotatingSecretInput.trim() || rotatingBusy) return;
-                              setRotatingBusy(true);
-                              setError(null);
-                              try {
-                                await onRotateVaultEntrySecret(entry, rotatingSecretInput.trim());
-                                setRotatingEntryId(null);
-                                setRotatingSecretInput('');
-                                setTestResults((prev) => ({
-                                  ...prev,
-                                  [entry.id]: {
-                                    ok: true,
-                                    message: 'Saved with persistent encryption',
-                                    latencyMs: 0,
-                                  },
-                                }));
-                              } catch (err) {
-                                setError(
-                                  err instanceof Error ? err.message : 'Unable to update credential.'
-                                );
-                              } finally {
-                                setRotatingBusy(false);
-                              }
-                            }}
-                            className="mt-2.5 flex flex-wrap items-center gap-2"
-                          >
-                            <input
-                              type="password"
-                              required
-                              autoComplete="off"
-                              value={rotatingSecretInput}
-                              onChange={(e) => setRotatingSecretInput(e.target.value)}
-                              placeholder="Paste API key or token to save persistently..."
-                              className="w-64 h-8 px-2.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
-                            />
-                            <button
-                              type="submit"
-                              disabled={rotatingBusy || !rotatingSecretInput.trim()}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
-                            >
-                              <Lock className="w-3 h-3" />
-                              <span>{rotatingBusy ? 'Saving...' : 'Save Key'}</span>
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setRotatingEntryId(null);
-                                setRotatingSecretInput('');
+                          entry.authMethod === 'email_password' || entry.provider === 'email_account' ? (
+                            <form
+                              onSubmit={async (e) => {
+                                e.preventDefault();
+                                if (!rotatingEmailInput.trim() || !rotatingPasswordInput.trim() || rotatingBusy) return;
+                                setRotatingBusy(true);
+                                setError(null);
+                                try {
+                                  const isImap = entry.provider === 'email_account';
+                                  await onRotateVaultEntryEmailLogin(entry, {
+                                    email: rotatingEmailInput.trim(),
+                                    password: rotatingPasswordInput,
+                                    authMode: isImap ? 'imap_smtp' : rotatingEmailMode,
+                                    imapHost: isImap ? rotatingImapHost.trim() : undefined,
+                                    imapPort: isImap ? Number(rotatingImapPort) || 993 : undefined,
+                                    smtpHost: isImap ? rotatingSmtpHost.trim() : undefined,
+                                    smtpPort: isImap ? Number(rotatingSmtpPort) || 465 : undefined,
+                                    secure: isImap ? (Number(rotatingSmtpPort) || 465) === 465 : undefined,
+                                  });
+                                  setRotatingEntryId(null);
+                                  setRotatingEmailInput('');
+                                  setRotatingPasswordInput('');
+                                  setTestResults((prev) => ({
+                                    ...prev,
+                                    [entry.id]: {
+                                      ok: true,
+                                      message: 'Saved email login with persistent encryption',
+                                      latencyMs: 0,
+                                    },
+                                  }));
+                                } catch (err) {
+                                  setError(
+                                    err instanceof Error ? err.message : 'Unable to update email login.'
+                                  );
+                                } finally {
+                                  setRotatingBusy(false);
+                                }
                               }}
-                              className="px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700"
+                              className="mt-2.5 space-y-2 max-w-md"
                             >
-                              Cancel
-                            </button>
-                          </form>
+                              <div className="flex flex-wrap gap-2">
+                                <input
+                                  type="email"
+                                  required
+                                  autoComplete="username"
+                                  value={rotatingEmailInput}
+                                  onChange={(e) => setRotatingEmailInput(e.target.value)}
+                                  placeholder="Login email address..."
+                                  className="w-52 h-8 px-2.5 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                                />
+                                <input
+                                  type="password"
+                                  required
+                                  autoComplete="new-password"
+                                  value={rotatingPasswordInput}
+                                  onChange={(e) => setRotatingPasswordInput(e.target.value)}
+                                  placeholder="New password / app password..."
+                                  className="w-52 h-8 px-2.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                                />
+                              </div>
+                              {entry.provider === 'email_account' && (
+                                <div className="flex flex-wrap gap-2">
+                                  <input
+                                    type="text"
+                                    required
+                                    value={rotatingImapHost}
+                                    onChange={(e) => setRotatingImapHost(e.target.value)}
+                                    placeholder="IMAP host (e.g. imap.gmail.com)"
+                                    className="w-44 h-8 px-2.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                                  />
+                                  <input
+                                    type="number"
+                                    value={rotatingImapPort}
+                                    onChange={(e) => setRotatingImapPort(e.target.value)}
+                                    placeholder="993"
+                                    className="w-16 h-8 px-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                                  />
+                                  <input
+                                    type="text"
+                                    value={rotatingSmtpHost}
+                                    onChange={(e) => setRotatingSmtpHost(e.target.value)}
+                                    placeholder="SMTP host"
+                                    className="w-44 h-8 px-2.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                                  />
+                                  <input
+                                    type="number"
+                                    value={rotatingSmtpPort}
+                                    onChange={(e) => setRotatingSmtpPort(e.target.value)}
+                                    placeholder="465"
+                                    className="w-16 h-8 px-2 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                                  />
+                                </div>
+                              )}
+                              <div className="flex items-center gap-2">
+                                <button
+                                  type="submit"
+                                  disabled={rotatingBusy || !rotatingEmailInput.trim() || !rotatingPasswordInput.trim()}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
+                                >
+                                  <Lock className="w-3 h-3" />
+                                  <span>{rotatingBusy ? 'Saving...' : 'Save Login'}</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRotatingEntryId(null);
+                                    setRotatingEmailInput('');
+                                    setRotatingPasswordInput('');
+                                  }}
+                                  className="px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700"
+                                >
+                                  Cancel
+                                </button>
+                              </div>
+                            </form>
+                          ) : (
+                            <form
+                              onSubmit={async (e) => {
+                                e.preventDefault();
+                                if (!rotatingSecretInput.trim() || rotatingBusy) return;
+                                setRotatingBusy(true);
+                                setError(null);
+                                try {
+                                  await onRotateVaultEntrySecret(entry, rotatingSecretInput.trim());
+                                  setRotatingEntryId(null);
+                                  setRotatingSecretInput('');
+                                  setTestResults((prev) => ({
+                                    ...prev,
+                                    [entry.id]: {
+                                      ok: true,
+                                      message: 'Saved with persistent encryption',
+                                      latencyMs: 0,
+                                    },
+                                  }));
+                                } catch (err) {
+                                  setError(
+                                    err instanceof Error ? err.message : 'Unable to update credential.'
+                                  );
+                                } finally {
+                                  setRotatingBusy(false);
+                                }
+                              }}
+                              className="mt-2.5 flex flex-wrap items-center gap-2"
+                            >
+                              <input
+                                type="password"
+                                required
+                                autoComplete="off"
+                                value={rotatingSecretInput}
+                                onChange={(e) => setRotatingSecretInput(e.target.value)}
+                                placeholder="Paste API key or token to save persistently..."
+                                className="w-64 h-8 px-2.5 text-xs font-mono rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+                              />
+                              <button
+                                type="submit"
+                                disabled={rotatingBusy || !rotatingSecretInput.trim()}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-600 text-white hover:bg-blue-700 disabled:opacity-50"
+                              >
+                                <Lock className="w-3 h-3" />
+                                <span>{rotatingBusy ? 'Saving...' : 'Save Key'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setRotatingEntryId(null);
+                                  setRotatingSecretInput('');
+                                }}
+                                className="px-2 py-1.5 rounded-lg border border-slate-300 dark:border-slate-700"
+                              >
+                                Cancel
+                              </button>
+                            </form>
+                          )
                         )}
                       </td>
                       <td className="py-3 px-4 text-slate-600 dark:text-slate-300">
-                        {entry.authMethod === 'oauth_login'
-                          ? `Account Login${entry.accountHandle ? ` (${entry.accountHandle})` : ''}`
-                          : entry.authMethod.replace('_', ' ')}
+                        {entry.provider === 'email_account'
+                          ? `Email IMAP/SMTP${entry.accountHandle ? ` (${entry.accountHandle})` : ''}`
+                          : entry.authMethod === 'email_password'
+                            ? `Email Login${entry.accountHandle ? ` (${entry.accountHandle})` : ''}`
+                            : entry.authMethod === 'oauth_login'
+                              ? `Account Login${entry.accountHandle ? ` (${entry.accountHandle})` : ''}`
+                              : entry.authMethod.replace('_', ' ')}
                       </td>
                       <td className="py-3 px-4 font-mono text-slate-500 dark:text-slate-400">
                         {entry.maskedPreview}
@@ -1097,16 +1617,51 @@ export function VaultView({
                         )}
                       </td>
                       <td className="py-3 px-5 text-right whitespace-nowrap space-x-2">
+                        {entry.category === 'llm' && defaultLlmOptionId !== entry.id && (
+                          <button
+                            type="button"
+                            onClick={() => onSetDefaultLlm(entry.id, entry.defaultModel || 'default')}
+                            className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300 bg-blue-50/70 dark:bg-blue-950/40 hover:bg-blue-100 dark:hover:bg-blue-950/70"
+                          >
+                            <span>Set Default</span>
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => {
-                            setRotatingEntryId((prev) => (prev === entry.id ? null : entry.id));
+                            if (rotatingEntryId === entry.id) {
+                              setRotatingEntryId(null);
+                              return;
+                            }
+                            setRotatingEntryId(entry.id);
                             setRotatingSecretInput('');
+                            setRotatingEmailInput(entry.accountHandle || '');
+                            setRotatingPasswordInput('');
+                            setRotatingEmailMode(
+                              entry.provider === 'email_account'
+                                ? 'imap_smtp'
+                                : entry.provider === 'web_http' || entry.provider === 'custom_api'
+                                  ? 'basic'
+                                  : 'saved_only'
+                            );
+                            if (entry.provider === 'email_account') {
+                              const match = entry.baseUrl.match(/^(?:imaps?|smtps?):\/\/([^:]+)(?::(\d+))?/i);
+                              setRotatingImapHost(match?.[1] || 'imap.gmail.com');
+                              setRotatingImapPort(match?.[2] || '993');
+                              setRotatingSmtpHost(
+                                match?.[1]?.replace(/^imap\./i, 'smtp.') || 'smtp.gmail.com'
+                              );
+                              setRotatingSmtpPort('465');
+                            }
                           }}
                           className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800"
                         >
-                          <KeyRound className="w-3 h-3" />
-                          <span>Update Key</span>
+                          {entry.authMethod === 'email_password' ? (
+                            <Mail className="w-3 h-3" />
+                          ) : (
+                            <KeyRound className="w-3 h-3" />
+                          )}
+                          <span>{entry.authMethod === 'email_password' ? 'Update Login' : 'Update Key'}</span>
                         </button>
                         <button
                           type="button"

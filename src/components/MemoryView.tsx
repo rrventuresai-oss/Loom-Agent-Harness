@@ -1,9 +1,15 @@
 import { Edit3, FolderUp, Plus, Save, Search, Trash2, X } from 'lucide-react';
 import { useState } from 'react';
-import type { MemoryCategory, MemoryItem } from '../types/loom';
+import {
+  type MemoryCategory,
+  type MemoryItem,
+  PROJECT_COLOR_STYLES,
+  type ProjectWorkspace,
+} from '../types/loom';
 
 interface MemoryViewProps {
   memories: MemoryItem[];
+  projects: ProjectWorkspace[];
   driveConnected: boolean;
   onCreateMemory: (input: {
     title: string;
@@ -12,6 +18,7 @@ interface MemoryViewProps {
     importance: number;
     source: 'user';
     tags: string[];
+    projectId?: string;
   }) => Promise<string>;
   onUpdateMemory: (
     memoryId: string,
@@ -21,6 +28,7 @@ interface MemoryViewProps {
       category: MemoryCategory;
       importance: number;
       tags: string[];
+      projectId?: string;
     }
   ) => Promise<void>;
   onDeleteMemory: (memoryId: string) => Promise<void>;
@@ -38,6 +46,7 @@ const CATEGORIES: Array<{ id: 'all' | MemoryCategory; label: string }> = [
 
 export function MemoryView({
   memories,
+  projects,
   driveConnected,
   onCreateMemory,
   onUpdateMemory,
@@ -46,6 +55,7 @@ export function MemoryView({
 }: MemoryViewProps) {
   const [search, setSearch] = useState('');
   const [categoryFilter, setCategoryFilter] = useState<'all' | MemoryCategory>('all');
+  const [projectFilter, setProjectFilter] = useState<string>('all');
   const [formOpen, setFormOpen] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
 
@@ -54,10 +64,17 @@ export function MemoryView({
   const [category, setCategory] = useState<MemoryCategory>('fact');
   const [importance, setImportance] = useState(3);
   const [tagsText, setTagsText] = useState('');
+  const [projectId, setProjectId] = useState('');
   const [error, setError] = useState<string | null>(null);
+
+  const projectMap = new Map(projects.map((p) => [p.id, p]));
 
   const filtered = memories.filter((m) => {
     if (categoryFilter !== 'all' && m.category !== categoryFilter) return false;
+    if (projectFilter === 'global' && m.projectId && projectMap.has(m.projectId)) return false;
+    if (projectFilter !== 'all' && projectFilter !== 'global' && m.projectId !== projectFilter) {
+      return false;
+    }
     const q = search.trim().toLowerCase();
     if (!q) return true;
     return (
@@ -74,6 +91,7 @@ export function MemoryView({
     setCategory('fact');
     setImportance(3);
     setTagsText('');
+    setProjectId(projectFilter !== 'all' && projectFilter !== 'global' ? projectFilter : '');
     setError(null);
     setFormOpen(true);
   }
@@ -85,6 +103,7 @@ export function MemoryView({
     setCategory(mem.category);
     setImportance(mem.importance);
     setTagsText(mem.tags.join(', '));
+    setProjectId(mem.projectId && projectMap.has(mem.projectId) ? mem.projectId : '');
     setError(null);
     setFormOpen(true);
   }
@@ -100,9 +119,17 @@ export function MemoryView({
       .slice(0, 10);
     try {
       if (editingId) {
-        await onUpdateMemory(editingId, { title, content, category, importance, tags });
+        await onUpdateMemory(editingId, { title, content, category, importance, tags, projectId });
       } else {
-        await onCreateMemory({ title, content, category, importance, source: 'user', tags });
+        await onCreateMemory({
+          title,
+          content,
+          category,
+          importance,
+          source: 'user',
+          tags,
+          projectId: projectId || undefined,
+        });
       }
       setFormOpen(false);
     } catch (err) {
@@ -147,15 +174,34 @@ export function MemoryView({
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
-          <div className="relative flex-1 min-w-[220px] max-w-md">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search titles, contents, or tags..."
-              className="w-full h-9 pl-8 pr-3 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
-            />
+          <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-[220px]">
+            <div className="relative flex-1 min-w-[200px] max-w-sm">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search titles, contents, or tags..."
+                className="w-full h-9 pl-8 pr-3 text-xs rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950"
+              />
+            </div>
+
+            {projects.length > 0 && (
+              <select
+                aria-label="Filter memories by project"
+                value={projectFilter}
+                onChange={(e) => setProjectFilter(e.target.value)}
+                className="h-9 px-3 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200"
+              >
+                <option value="all">All Projects &amp; Global</option>
+                <option value="global">Global Only (Shared)</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    Project: {p.name}
+                  </option>
+                ))}
+              </select>
+            )}
           </div>
 
           <div className="flex items-center gap-1 p-1 bg-slate-100 dark:bg-slate-950 rounded-lg overflow-x-auto">
@@ -242,7 +288,24 @@ export function MemoryView({
             />
           </div>
 
-          <div className="grid sm:grid-cols-2 gap-4">
+          <div className="grid sm:grid-cols-3 gap-4">
+            <div className="space-y-1">
+              <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
+                Project Scope
+              </label>
+              <select
+                value={projectId}
+                onChange={(e) => setProjectId(e.target.value)}
+                className="w-full h-9 px-3 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
+              >
+                <option value="">Global (Shared across all projects)</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name} (Isolated)
+                  </option>
+                ))}
+              </select>
+            </div>
             <div className="space-y-1">
               <label className="text-xs font-medium text-slate-700 dark:text-slate-300">
                 Tags (comma-separated, up to 10)
@@ -304,13 +367,28 @@ export function MemoryView({
           </div>
         ) : (
           <div className="divide-y divide-slate-200 dark:divide-slate-800">
-            {filtered.map((mem) => (
+            {filtered.map((mem) => {
+              const proj = mem.projectId ? projectMap.get(mem.projectId) : undefined;
+              const projStyle = proj ? PROJECT_COLOR_STYLES[proj.color || 'blue'] : null;
+              return (
               <div key={mem.id} className="px-6 py-4 flex items-start justify-between gap-4">
                 <div className="space-y-1.5 min-w-0 flex-1">
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                  <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                     <h3 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                       {mem.title}
                     </h3>
+                    {proj && projStyle ? (
+                      <span
+                        className={`inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] font-medium rounded border ${projStyle.badge}`}
+                      >
+                        <span className={`w-1.5 h-1.5 rounded-full ${projStyle.dot}`} />
+                        {proj.name}
+                      </span>
+                    ) : (
+                      <span className="inline-flex items-center px-2 py-0.5 text-[11px] font-medium rounded border border-slate-200 dark:border-slate-700 text-slate-500 dark:text-slate-400">
+                        Global
+                      </span>
+                    )}
                     <span className="text-xs text-slate-500 dark:text-slate-400">
                       {mem.category} · Priority{' '}
                       <span className="font-mono tabular-nums">{mem.importance}/5</span> ·{' '}
@@ -346,7 +424,8 @@ export function MemoryView({
                   </button>
                 </div>
               </div>
-            ))}
+              );
+            })}
           </div>
         )}
       </div>

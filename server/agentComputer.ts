@@ -235,70 +235,134 @@ export class AgentVirtualComputer {
   }
 
   private runSandboxedNodeScript(code: string, scriptPathLabel: string, args: string[]): string {
-    const logs: string[] = [];
-    const self = this;
-
-    const pushLog = (prefix: string, items: unknown[]) => {
-      const line = items
-        .map((item) => {
-          if (typeof item === 'string') return item;
-          try {
-            return JSON.stringify(item);
-          } catch {
-            return String(item);
-          }
-        })
-        .join(' ');
-      logs.push(prefix ? `${prefix}${line}` : line);
-    };
-
-    const virtualFs = {
-      cwd: () => self.cwd,
-      existsSync: (p: string) => self.files.has(normalizeVirtualPath(String(p), self.cwd)),
-      readFileSync: (p: string) => self.readFile(String(p)).content,
-      writeFileSync: (p: string, data: unknown) => {
-        const text = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
-        self.writeFile(String(p), text);
-        return true;
-      },
-      readdirSync: (p?: string) => self.listEntries(p).files.map((f) => f.path),
-      unlinkSync: (p: string) => self.deleteFile(String(p)).deleted,
-    };
+    // Pass ONLY primitive strings into the VM context so zero host-realm objects
+    // or function constructors ever cross the sandbox boundary.
+    const initialFilesObj: Record<string, string> = {};
+    for (const [p, file] of this.files.entries()) {
+      initialFilesObj[p] = file.content;
+    }
 
     const sandbox = Object.create(null) as Record<string, unknown>;
-    sandbox.__code = code;
+    sandbox.__initialFilesJson = JSON.stringify(initialFilesObj);
     sandbox.__argsJson = JSON.stringify(args);
     sandbox.__cwd = this.cwd;
+    sandbox.__homeDir = this.getHomeDir();
+    sandbox.__handle = this.handle;
     sandbox.__script = scriptPathLabel;
-    sandbox.console = {
-      log: (...items: unknown[]) => pushLog('', items),
-      info: (...items: unknown[]) => pushLog('', items),
-      warn: (...items: unknown[]) => pushLog('[warn] ', items),
-      error: (...items: unknown[]) => pushLog('[error] ', items),
-    };
-    sandbox.fs = virtualFs;
-    sandbox.computer = virtualFs;
-    sandbox.process = {
-      cwd: () => self.cwd,
-      argv: ['node', scriptPathLabel, ...args],
-      env: { HOME: self.getHomeDir(), USER: self.handle },
-    };
 
     const context = vm.createContext(sandbox, {
       codeGeneration: { strings: false, wasm: false },
     });
 
-    // Execute script body directly inside strict IIFE with codeGeneration disabled
     const directScript = `(function() {
       "use strict";
+      const __files = Object.assign(Object.create(null), JSON.parse(__initialFilesJson));
+      const __logs = [];
+      const __mutations = [];
+      const __cwdVal = String(__cwd);
+      const __homeVal = String(__homeDir);
+      const __handleVal = String(__handle);
+      const __scriptVal = String(__script);
       const argv = JSON.parse(__argsJson);
-      ${code}
+
+      function __normPath(rawPath) {
+        const cleaned = String(rawPath || '').replace(/\\\\/g, '/').trim();
+        const base = cleaned.startsWith('/') ? cleaned : (__cwdVal + '/' + cleaned);
+        const parts = base.split('/').filter(function(s) { return s && s !== '.'; });
+        const out = [];
+        for (let i = 0; i < parts.length; i++) {
+          if (parts[i] === '..') out.pop();
+          else out.push(parts[i].replace(/[\\0\\r\\n]/g, ''));
+        }
+        return ('/' + out.join('/')).slice(0, 240) || '/';
+      }
+
+      function __pushLog(prefix, items) {
+        const line = items.map(function(item) {
+          if (typeof item === 'string') return item;
+          try { return JSON.stringify(item); } catch (_) { return String(item); }
+        }).join(' ');
+        __logs.push(prefix ? prefix + line : line);
+      }
+
+      const console = Object.freeze({
+        log: function() { __pushLog('', Array.prototype.slice.call(arguments)); },
+        info: function() { __pushLog('', Array.prototype.slice.call(arguments)); },
+        warn: function() { __pushLog('[warn] ', Array.prototype.slice.call(arguments)); },
+        error: function() { __pushLog('[error] ', Array.prototype.slice.call(arguments)); },
+      });
+
+      const fs = Object.freeze({
+        cwd: function() { return __cwdVal; },
+        existsSync: function(p) { return Object.prototype.hasOwnProperty.call(__files, __normPath(p)); },
+        readFileSync: function(p) {
+          const np = __normPath(p);
+          if (!Object.prototype.hasOwnProperty.call(__files, np)) {
+            throw new Error('No such file in agent computer: ' + np);
+          }
+          return __files[np];
+        },
+        writeFileSync: function(p, data) {
+          const np = __normPath(p);
+          const text = typeof data === 'string' ? data : JSON.stringify(data, null, 2);
+          __files[np] = text;
+          __mutations.push({ action: 'upsert', path: np, content: text });
+          return true;
+        },
+        readdirSync: function(p) {
+          const target = p ? __normPath(p) : '/';
+          const prefix = target === '/' ? '/' : (target + '/');
+          return Object.keys(__files).filter(function(k) {
+            return target === '/' || k === target || k.startsWith(prefix);
+          }).sort();
+        },
+        unlinkSync: function(p) {
+          const np = __normPath(p);
+          if (!Object.prototype.hasOwnProperty.call(__files, np)) {
+            throw new Error('No such file in agent computer: ' + np);
+          }
+          delete __files[np];
+          __mutations.push({ action: 'delete', path: np });
+          return true;
+        },
+      });
+      const computer = fs;
+
+      const process = Object.freeze({
+        cwd: function() { return __cwdVal; },
+        argv: ['node', __scriptVal].concat(argv),
+        env: Object.freeze({ HOME: __homeVal, USER: __handleVal }),
+      });
+
+      const __returned = (function() {
+        ${code}
+      })();
+
+      if (__returned !== undefined && __logs.length === 0) {
+        __logs.push(typeof __returned === 'string' ? __returned : JSON.stringify(__returned, null, 2));
+      }
+
+      return JSON.stringify({ logs: __logs, mutations: __mutations });
     })();`;
+
     const script = new vm.Script(directScript, { filename: scriptPathLabel });
-    const returned = script.runInContext(context, { timeout: 1200 });
-    if (returned !== undefined && logs.length === 0) {
-      logs.push(typeof returned === 'string' ? returned : JSON.stringify(returned, null, 2));
+    const rawResult = script.runInContext(context, { timeout: 1200 });
+    const parsed = JSON.parse(String(rawResult || '{}')) as {
+      logs?: string[];
+      mutations?: Array<{ action: 'upsert' | 'delete'; path: string; content?: string }>;
+    };
+
+    for (const mut of parsed.mutations || []) {
+      if (mut.action === 'upsert') {
+        this.writeFile(mut.path, String(mut.content ?? ''));
+      } else if (mut.action === 'delete') {
+        if (this.files.has(normalizeVirtualPath(mut.path, this.cwd))) {
+          this.deleteFile(mut.path);
+        }
+      }
     }
+
+    const logs = Array.isArray(parsed.logs) ? parsed.logs : [];
     return logs.join('\n').slice(0, 12000) || '(script exited cleanly with no output)';
   }
 

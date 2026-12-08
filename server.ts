@@ -8,6 +8,7 @@ import {
   type AgentDocumentContext,
   type AgentMemoryContext,
   type AgentPersonaContext,
+  type AgentProjectContext,
   type AgentSkillContext,
   type AgentVaultConnectorContext,
   type GoogleWorkspaceConnectionContext,
@@ -15,6 +16,15 @@ import {
   runAgentLoop,
 } from './server/agentEngine.ts';
 import { type AuthenticatedRequest, requireFirebaseAuth } from './server/auth.ts';
+import {
+  type EmailLoginAuthMode,
+  buildBasicAuthHeader,
+  buildEmailPasswordSecretPayload,
+  exchangeEmailLoginForAuthHeaders,
+  parseEmailPasswordSecret,
+  testEmailAccountConnection,
+  validateEmailPasswordHosts,
+} from './server/emailConnector.ts';
 import {
   PROVIDER_DEFAULTS,
   type ProviderId,
@@ -61,6 +71,14 @@ async function startServer() {
   const app = express();
   const PORT = 3000;
 
+  app.disable('x-powered-by');
+  app.use((_req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+    next();
+  });
+
   app.use(express.json({ limit: '12mb' }));
 
   // Health & runtime capability status (no secrets)
@@ -77,10 +95,53 @@ async function startServer() {
   // Register popup OAuth routes for OpenRouter, GitHub, Slack, Notion, Linear
   registerOAuthRoutes(app);
 
-  // Encrypt a user-supplied secret server-side (AES-256-GCM bound to user UID) before saving to Firestore
+  // Encrypt a user-supplied secret or email/password login server-side (AES-256-GCM bound to user UID) before saving to Firestore
   app.post('/api/vault/encrypt', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const { secret, baseUrl } = req.body as { secret?: string; baseUrl?: string };
+      const { secret, baseUrl, emailLogin } = req.body as {
+        secret?: string;
+        baseUrl?: string;
+        emailLogin?: {
+          email?: string;
+          password?: string;
+          authMode?: EmailLoginAuthMode;
+          loginUrl?: string;
+          imapHost?: string;
+          imapPort?: number;
+          smtpHost?: string;
+          smtpPort?: number;
+          secure?: boolean;
+        };
+      };
+
+      if (emailLogin && typeof emailLogin === 'object') {
+        const built = buildEmailPasswordSecretPayload({
+          email: String(emailLogin.email || ''),
+          password: String(emailLogin.password || ''),
+          authMode: emailLogin.authMode,
+          baseUrl,
+          loginUrl: emailLogin.loginUrl,
+          imapHost: emailLogin.imapHost,
+          imapPort: emailLogin.imapPort,
+          smtpHost: emailLogin.smtpHost,
+          smtpPort: emailLogin.smtpPort,
+          secure: emailLogin.secure,
+        });
+        await validateEmailPasswordHosts(built.payload, baseUrl);
+
+        const encrypted = encryptVaultSecret(built.payloadJson, req.user!.uid);
+        res.json({
+          ciphertext: encrypted.ciphertext,
+          iv: encrypted.iv,
+          authTag: encrypted.authTag,
+          maskedPreview: built.maskedPreview,
+          normalizedBaseUrl: built.normalizedBaseUrl,
+          accountHandle: built.accountHandle,
+          persistentKeyConfigured: isPersistentVaultKeyConfigured(),
+        });
+        return;
+      }
+
       if (!secret || typeof secret !== 'string' || secret.trim().length < 4) {
         res.status(400).json({ error: 'Please provide a valid API key, token, or webhook URL.' });
         return;
@@ -106,9 +167,10 @@ async function startServer() {
   // Live server-side connection test for an LLM provider or external tool vault entry
   app.post('/api/vault/test', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
     try {
-      const { provider, category, baseUrl, defaultModel, ciphertext, iv, authTag } = req.body as {
+      const { provider, category, authMethod, baseUrl, defaultModel, ciphertext, iv, authTag } = req.body as {
         provider: string;
         category: 'llm' | 'tool' | 'storage';
+        authMethod?: string;
         baseUrl: string;
         defaultModel: string;
         ciphertext: string;
@@ -156,6 +218,21 @@ async function startServer() {
         return;
       }
 
+      const emailCred = parseEmailPasswordSecret(secret);
+      if (provider === 'email_account' || emailCred?.authMode === 'imap_smtp') {
+        if (!emailCred) {
+          res.status(400).json({
+            ok: false,
+            latencyMs: 0,
+            message: 'Email account credential format is invalid — update login credentials in Vault.',
+          });
+          return;
+        }
+        const result = await testEmailAccountConnection(emailCred);
+        res.json(result);
+        return;
+      }
+
       // External Tool connector connectivity check
       const start = Date.now();
       let testUrl = baseUrl;
@@ -164,7 +241,47 @@ async function startServer() {
         'User-Agent': 'Loom-Agent-Harness/1.0',
       };
 
-      if (provider === 'brave_search') {
+      if (authMethod === 'email_password' || emailCred) {
+        if (!emailCred) {
+          res.status(400).json({
+            ok: false,
+            latencyMs: 0,
+            message: 'Saved email login is missing structured credentials — click Update Login.',
+          });
+          return;
+        }
+        await validateEmailPasswordHosts(emailCred, baseUrl);
+        if (emailCred.authMode === 'json_login') {
+          await exchangeEmailLoginForAuthHeaders(emailCred, baseUrl);
+          res.json({
+            ok: true,
+            latencyMs: Date.now() - start,
+            message: `Verified email login for ${emailCred.email}`,
+          });
+          return;
+        }
+        if (emailCred.authMode === 'saved_only') {
+          await validateOutboundUrl(testUrl);
+          const response = await fetch(testUrl, {
+            method: 'GET',
+            headers,
+            redirect: 'manual',
+            signal: AbortSignal.timeout(10000),
+          });
+          const latencyMs = Date.now() - start;
+          const reachable = response.status >= 200 && response.status < 500;
+          res.json({
+            ok: reachable,
+            latencyMs,
+            message: reachable
+              ? `Saved login for ${emailCred.email} · Endpoint reachable (HTTP ${response.status})`
+              : `Endpoint responded with HTTP ${response.status}`,
+          });
+          return;
+        }
+        // Default: HTTP Basic Auth with email:password
+        headers.Authorization = buildBasicAuthHeader(emailCred.email, emailCred.password);
+      } else if (provider === 'brave_search') {
         const normalizedBase = (baseUrl || 'https://api.search.brave.com').replace(/\/+$/, '');
         testUrl = `${normalizedBase}/res/v1/llm/context?q=brave+search`;
         headers['Accept-Encoding'] = 'gzip';
@@ -190,15 +307,21 @@ async function startServer() {
       await validateOutboundUrl(testUrl);
 
       const response = await fetch(testUrl, {
-        method: provider === 'linear' ? 'POST' : 'GET',
+        method: provider === 'linear' && !emailCred ? 'POST' : 'GET',
         headers,
-        body: provider === 'linear' ? JSON.stringify({ query: '{ viewer { id name } }' }) : undefined,
+        body: provider === 'linear' && !emailCred ? JSON.stringify({ query: '{ viewer { id name } }' }) : undefined,
         signal: AbortSignal.timeout(10000),
       });
 
       const latencyMs = Date.now() - start;
       if (response.ok) {
-        res.json({ ok: true, latencyMs, message: `Verified (${response.status} OK)` });
+        res.json({
+          ok: true,
+          latencyMs,
+          message: emailCred
+            ? `Verified Basic Auth for ${emailCred.email} (${response.status} OK)`
+            : `Verified (${response.status} OK)`,
+        });
       } else {
         res.json({ ok: false, latencyMs, message: `Endpoint responded with HTTP ${response.status}` });
       }
@@ -263,6 +386,7 @@ async function startServer() {
         connectors?: AgentVaultConnectorContext[];
         documents?: AgentDocumentContext[];
         agentProfile?: AgentPersonaContext;
+        projectContext?: AgentProjectContext;
         computerFiles?: VirtualComputerFile[];
         enableMemory?: boolean;
         enableSelfImprove?: boolean;
@@ -342,6 +466,21 @@ async function startServer() {
             }))
         : [];
 
+      const projectContext: AgentProjectContext | undefined =
+        body.projectContext && typeof body.projectContext.id === 'string' && body.projectContext.id.trim()
+          ? {
+              id: String(body.projectContext.id).trim().slice(0, 128),
+              name: String(body.projectContext.name || 'Project').slice(0, 100),
+              slug: String(body.projectContext.slug || 'project').slice(0, 64),
+              description: String(body.projectContext.description || '').slice(0, 600),
+              instructions: String(body.projectContext.instructions || '').slice(0, 8000),
+              driveFolderId:
+                typeof body.projectContext.driveFolderId === 'string' && body.projectContext.driveFolderId.trim()
+                  ? body.projectContext.driveFolderId.trim().slice(0, 128)
+                  : undefined,
+            }
+          : undefined;
+
       const result = await runAgentLoop({
         ownerUid: uid,
         prompt: effectivePrompt.slice(0, 10000),
@@ -352,12 +491,13 @@ async function startServer() {
         connectors: Array.isArray(body.connectors) ? body.connectors : [],
         documents,
         agentProfile,
+        projectContext,
         computerFiles,
         enableMemory: body.enableMemory !== false,
         enableSelfImprove: body.enableSelfImprove !== false,
         enableWebConnector: body.enableWebConnector !== false,
         googleDriveToken,
-        driveFolderId: body.driveFolderId,
+        driveFolderId: projectContext?.driveFolderId || body.driveFolderId,
         googleWorkspaceConnections,
       });
 
@@ -651,14 +791,36 @@ Return ONLY valid JSON without markdown fences.`;
           })
       : [];
 
+    const projects: AgentProjectContext[] = Array.isArray(obj.projects)
+      ? obj.projects
+          .filter((p) => p && typeof p === 'object')
+          .slice(0, 40)
+          .map((p) => {
+            const proj = p as Record<string, unknown>;
+            return {
+              id: String(proj.id || '').slice(0, 128),
+              name: String(proj.name || 'Project').slice(0, 100),
+              slug: String(proj.slug || 'project').slice(0, 64),
+              description: String(proj.description || '').slice(0, 600),
+              instructions: String(proj.instructions || '').slice(0, 8000),
+              driveFolderId:
+                typeof proj.driveFolderId === 'string' && proj.driveFolderId.trim()
+                  ? proj.driveFolderId.trim().slice(0, 128)
+                  : undefined,
+            };
+          })
+          .filter((p) => p.id)
+      : [];
+
     return {
-      defaultProvider: String(obj.defaultProvider || 'gemini').slice(0, 48),
-      defaultModel: String(obj.defaultModel || 'gemini-4-hydrogen').slice(0, 100),
+      defaultProvider: String(obj.defaultProvider || '').slice(0, 48),
+      defaultModel: String(obj.defaultModel || '').slice(0, 100),
       defaultVaultLlmId: typeof obj.defaultVaultLlmId === 'string' ? obj.defaultVaultLlmId.slice(0, 128) : undefined,
       vaultLlms,
       defaultAgentId: typeof obj.defaultAgentId === 'string' ? obj.defaultAgentId.slice(0, 128) : undefined,
       agents,
-      memories: Array.isArray(obj.memories) ? (obj.memories as TelegramContextSnapshot['memories']).slice(0, 40) : [],
+      projects,
+      memories: Array.isArray(obj.memories) ? (obj.memories as TelegramContextSnapshot['memories']).slice(0, 60) : [],
       skills: Array.isArray(obj.skills) ? (obj.skills as TelegramContextSnapshot['skills']).slice(0, 40) : [],
       connectors: Array.isArray(obj.connectors) ? (obj.connectors as TelegramContextSnapshot['connectors']).slice(0, 20) : [],
       googleWorkspaceConnections,
@@ -894,6 +1056,10 @@ Return ONLY valid JSON without markdown fences.`;
               : undefined,
           timezone: String(item.timezone || 'UTC').slice(0, 64),
           targetType,
+          projectId:
+            typeof item.projectId === 'string' && item.projectId.trim()
+              ? item.projectId.trim().slice(0, 128)
+              : undefined,
           agentId: typeof item.agentId === 'string' && item.agentId ? item.agentId.slice(0, 128) : undefined,
           workflowId:
             typeof item.workflowId === 'string' && item.workflowId

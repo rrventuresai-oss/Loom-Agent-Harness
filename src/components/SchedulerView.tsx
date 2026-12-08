@@ -20,6 +20,8 @@ import {
   type AgentProfile,
   CRON_PRESETS,
   type CronValidationResult,
+  PROJECT_COLOR_STYLES,
+  type ProjectWorkspace,
   type ScheduledTask,
   type ScheduledTaskScheduleType,
   type ScheduledTaskTargetType,
@@ -30,6 +32,7 @@ import {
 
 interface SchedulerViewProps {
   tasks: ScheduledTask[];
+  projects: ProjectWorkspace[];
   agents: AgentProfile[];
   workflows: WorkflowItem[];
   runtimeStatus: SchedulerRuntimeStatus | null;
@@ -42,6 +45,7 @@ interface SchedulerViewProps {
     intervalMinutes?: number;
     timezone: string;
     targetType: ScheduledTaskTargetType;
+    projectId?: string;
     agentId?: string;
     workflowId?: string;
     prompt: string;
@@ -59,6 +63,7 @@ interface SchedulerViewProps {
       intervalMinutes?: number;
       timezone: string;
       targetType: ScheduledTaskTargetType;
+      projectId?: string;
       agentId?: string;
       workflowId?: string;
       prompt: string;
@@ -117,6 +122,7 @@ function formatReadableTimestamp(iso?: string): string {
 
 export function SchedulerView({
   tasks,
+  projects,
   agents,
   workflows,
   runtimeStatus,
@@ -144,6 +150,7 @@ export function SchedulerView({
   const [onceDatetime, setOnceDatetime] = useState(() => toDatetimeLocalValue());
   const [timezone, setTimezone] = useState(browserTz);
   const [targetType, setTargetType] = useState<ScheduledTaskTargetType>('agent_prompt');
+  const [projectId, setProjectId] = useState('');
   const [agentId, setAgentId] = useState('');
   const [workflowId, setWorkflowId] = useState(workflows[0]?.id || '');
   const [prompt, setPrompt] = useState('');
@@ -213,6 +220,7 @@ export function SchedulerView({
     setOnceDatetime(toDatetimeLocalValue());
     setTimezone(browserTz);
     setTargetType('agent_prompt');
+    setProjectId('');
     setAgentId('');
     setWorkflowId(workflows[0]?.id || '');
     setPrompt('');
@@ -232,6 +240,7 @@ export function SchedulerView({
     setOnceDatetime(toDatetimeLocalValue(task.nextRunAt));
     setTimezone(task.timezone || browserTz);
     setTargetType(task.targetType);
+    setProjectId(task.projectId || '');
     setAgentId(task.agentId || '');
     setWorkflowId(task.workflowId || workflows[0]?.id || '');
     setPrompt(task.prompt);
@@ -308,6 +317,7 @@ export function SchedulerView({
         intervalMinutes: cleanInterval,
         timezone: timezone.trim() || 'UTC',
         targetType,
+        projectId: projectId || undefined,
         agentId: targetType === 'agent_prompt' ? agentId || undefined : undefined,
         workflowId: targetType === 'workflow' ? workflowId || undefined : undefined,
         prompt: cleanPrompt,
@@ -672,7 +682,25 @@ export function SchedulerView({
           </div>
 
           {/* Target Action */}
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            <div>
+              <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                Project Workspace (optional)
+              </label>
+              <select
+                value={projectId}
+                onChange={(e) => setProjectId(e.target.value)}
+                className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100"
+              >
+                <option value="">General (No Project)</option>
+                {projects.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.name}
+                  </option>
+                ))}
+              </select>
+            </div>
+
             <div>
               <label className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
                 Target Execution Type
@@ -806,6 +834,10 @@ export function SchedulerView({
             {tasks.map((task) => {
               const targetAgent = task.agentId ? agents.find((a) => a.id === task.agentId) : null;
               const targetWorkflow = task.workflowId ? workflows.find((w) => w.id === task.workflowId) : null;
+              const targetProject = task.projectId ? projects.find((p) => p.id === task.projectId) : null;
+              const targetProjectStyle = targetProject
+                ? PROJECT_COLOR_STYLES[targetProject.color || 'blue']
+                : null;
               const targetLabel =
                 task.targetType === 'workflow'
                   ? `Workflow: ${targetWorkflow?.name || 'Missing workflow'}`
@@ -836,6 +868,14 @@ export function SchedulerView({
                         <h4 className="text-sm font-semibold text-slate-900 dark:text-slate-100">
                           {task.name}
                         </h4>
+                        {targetProject && targetProjectStyle && (
+                          <span
+                            className={`inline-flex items-center gap-1.5 text-[11px] font-medium px-2 py-0.5 rounded border ${targetProjectStyle.badge}`}
+                          >
+                            <span className={`w-1.5 h-1.5 rounded-full ${targetProjectStyle.dot}`} />
+                            {targetProject.name}
+                          </span>
+                        )}
                         <span className="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
                           {task.scheduleType === 'cron'
                             ? `${task.cronExpression} · ${task.timezone}`

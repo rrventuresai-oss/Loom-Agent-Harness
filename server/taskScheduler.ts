@@ -53,6 +53,7 @@ export interface SyncedScheduledTask {
   intervalMinutes?: number;
   timezone: string;
   targetType: 'agent_prompt' | 'workflow';
+  projectId?: string;
   agentId?: string;
   workflowId?: string;
   prompt: string;
@@ -92,6 +93,7 @@ export interface SchedulerSyncEvent {
   workflowId?: string;
   run?: {
     title: string;
+    projectId?: string;
     agentId?: string;
     agentName?: string;
     prompt: string;
@@ -579,8 +581,8 @@ function getOrCreateUserSchedulerState(ownerUid: string): UserSchedulerState {
       tasks: new Map(),
       inFlightTaskIds: new Set(),
       context: {
-        defaultProvider: 'gemini',
-        defaultModel: 'gemini-4-hydrogen',
+        defaultProvider: '',
+        defaultModel: '',
         vaultLlms: [],
         agents: [],
         memories: [],
@@ -604,24 +606,37 @@ function resolveLlmConfigFromContext(
   desiredModel?: string,
   preferredVaultId?: string
 ): ProviderRuntimeConfig {
-  const provider = desiredProvider || ctx.defaultProvider || 'gemini';
-  const model = desiredModel || ctx.defaultModel || 'gemini-4-hydrogen';
+  let provider = (desiredProvider || ctx.defaultProvider || '').trim();
+  let model = (desiredModel || ctx.defaultModel || '').trim();
 
   let chosenEntry: SyncedVaultLlmEntry | undefined;
   if (preferredVaultId) {
     chosenEntry = ctx.vaultLlms.find((v) => v.id === preferredVaultId);
-  } else if (ctx.defaultVaultLlmId && provider === ctx.defaultProvider) {
+  } else if (ctx.defaultVaultLlmId && (!provider || provider === ctx.defaultProvider)) {
     chosenEntry = ctx.vaultLlms.find((v) => v.id === ctx.defaultVaultLlmId);
   }
-  if (!chosenEntry && provider !== 'gemini') {
+  if (!chosenEntry && provider && provider !== 'gemini') {
     chosenEntry = ctx.vaultLlms.find((v) => v.provider === provider);
   }
+  if (!chosenEntry && provider !== 'gemini' && ctx.vaultLlms.length > 0) {
+    chosenEntry = ctx.vaultLlms[0];
+    provider = chosenEntry.provider;
+    if (!model) {
+      model = chosenEntry.defaultModel;
+    }
+  }
 
-  if (!provider || provider === 'gemini' || !chosenEntry) {
+  if (provider === 'gemini' && !chosenEntry) {
     return {
       provider: 'gemini',
-      model: provider === 'gemini' ? model || 'gemini-4-hydrogen' : 'gemini-4-hydrogen',
+      model: model || 'gemini-4-hydrogen',
     };
+  }
+
+  if (!chosenEntry) {
+    throw new Error(
+      'No LLM provider configured. Connect an LLM provider (such as OpenRouter, OpenAI, Anthropic, or DeepSeek) in Vault.'
+    );
   }
 
   const apiKey = decryptVaultSecret(
@@ -703,6 +718,9 @@ async function executeScheduledTask(
 
   try {
     const ctx = state.context;
+    const activeProject = task.projectId
+      ? (ctx.projects || []).find((p) => p.id === task.projectId)
+      : undefined;
 
     if (task.targetType === 'workflow' && task.workflowId) {
       const wf = ctx.workflows.find((w) => w.id === task.workflowId);
@@ -713,6 +731,13 @@ async function executeScheduledTask(
       let previousOutput = '';
       const stepLogs: AgentTraceStep[] = [];
       const usedSkillIds: string[] = [];
+
+      const scopedMemories = activeProject
+        ? [
+            ...ctx.memories.filter((m) => m.projectId === activeProject.id),
+            ...ctx.memories.filter((m) => !m.projectId),
+          ]
+        : ctx.memories;
 
       for (let idx = 0; idx < wf.steps.length; idx++) {
         const step = wf.steps[idx];
@@ -743,16 +768,19 @@ async function executeScheduledTask(
             ownerUid: state.ownerUid,
           });
         } else {
+          const projectNote = activeProject
+            ? `\nActive Project: ${activeProject.name}${activeProject.instructions ? `\nProject Brief: ${activeProject.instructions.slice(0, 1200)}` : ''}`
+            : '';
           const memContext =
-            ctx.memories.length > 0
-              ? `\nRelevant persistent memory:\n${ctx.memories
+            scopedMemories.length > 0
+              ? `\nRelevant persistent memory:\n${scopedMemories
                   .slice(0, 8)
                   .map((m) => `- ${m.title}: ${m.content.slice(0, 220)}`)
                   .join('\n')}`
               : '';
           const turn = await runLlmTurn({
             config: stepLlm,
-            systemInstruction: `You are executing scheduled workflow "${wf.name}", step "${step.title}".${memContext}`,
+            systemInstruction: `You are executing scheduled workflow "${wf.name}", step "${step.title}".${projectNote}${memContext}`,
             messages: [{ role: 'user', content: rendered }],
             tools: [],
           });
@@ -773,6 +801,7 @@ async function executeScheduledTask(
       outputText = previousOutput || '(Workflow finished with empty output.)';
       runRecord = {
         title: `Cron: ${task.name}`.slice(0, 140),
+        projectId: activeProject?.id,
         agentName: targetLabel,
         prompt: task.prompt.slice(0, 10000),
         response: outputText.slice(0, 40000),
@@ -810,6 +839,7 @@ async function executeScheduledTask(
         memories: ctx.memories,
         skills: ctx.skills,
         connectors: ctx.connectors,
+        projectContext: activeProject,
         agentProfile: targetAgent
           ? {
               id: targetAgent.id,
@@ -825,7 +855,7 @@ async function executeScheduledTask(
         enableMemory: targetAgent ? targetAgent.memoryEnabled : true,
         enableSelfImprove: targetAgent ? targetAgent.selfImproveEnabled : true,
         enableWebConnector: targetAgent ? targetAgent.webEnabled : true,
-        driveFolderId: ctx.driveFolderId,
+        driveFolderId: activeProject?.driveFolderId || ctx.driveFolderId,
         googleWorkspaceConnections:
           !targetAgent || targetAgent.workspaceEnabled ? ctx.googleWorkspaceConnections : [],
       });
@@ -837,6 +867,7 @@ async function executeScheduledTask(
       outputText = result.response || '(Completed with no text output.)';
       runRecord = {
         title: `Cron: ${task.name}`.slice(0, 140),
+        projectId: activeProject?.id,
         agentId: targetAgent?.id,
         agentName: targetAgent ? `${targetAgent.name} (@${targetAgent.handle})` : undefined,
         prompt: task.prompt.slice(0, 10000),
