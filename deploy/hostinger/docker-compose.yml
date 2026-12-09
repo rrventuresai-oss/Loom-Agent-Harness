@@ -8,8 +8,8 @@ services:
     environment:
       NODE_ENV: production
       PORT: "8080"
-      APP_URL: "https://app.yourdomain.com"
-      ALLOWED_EMAIL: "customer@yourdomain.com"
+      APP_URL: "https://loomagents.tech"
+      ALLOWED_EMAIL: "reedreedventures@gmail.com"
       VAULT_ENCRYPTION_KEY: "REPLACE_WITH_32_PLUS_CHAR_RANDOM_SECRET"
       SCHEDULER_CRON_SECRET: "REPLACE_WITH_32_PLUS_CHAR_RANDOM_SECRET"
       TELEGRAM_WEBHOOK_SECRET: "REPLACE_WITH_32_PLUS_CHAR_RANDOM_SECRET"
