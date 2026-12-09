@@ -7,4 +7,6 @@ coverage/
 .env*
 !.env.example
 .vault-local.key
-
+.loom-runtime/
+.playwright-cli/
+.aistudio/

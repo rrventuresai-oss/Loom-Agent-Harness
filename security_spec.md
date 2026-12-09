@@ -1,7 +1,7 @@
 # Security Specification (Phase 0 — Payload-First TDD)
 
 ## 1. Data Invariants
-1. **Strict Owner Isolation**: Every document under `/users/{userId}` and its subcollections (`memories`, `skills`, `workflows`, `vault`, `agents`, `agents/{agentId}/files`, `runs`) can only be read, listed, created, updated, or deleted by the authenticated, email-verified owner (`request.auth.token.email == 'joshjreed1@gmail.com'`) whose `request.auth.uid == userId`.
+1. **Strict Owner Isolation**: Every document under `/users/{userId}` and its subcollections (`projects`, `memories`, `skills`, `workflows`, `vault`, `agents`, `agents/{agentId}/files`, `runs`, `telegramBridges`, `scheduledTasks`) can only be read, listed, created, updated, or deleted by the authenticated, email-verified user (`request.auth.token.email_verified == true`) whose `request.auth.uid == userId` (with per-instance `ALLOWED_EMAIL` enforced on the backend).
 2. **Master Gate Existence**: No subcollection record (`memories`, `skills`, `workflows`, `vault`, `agents`, `runs`) may be created unless `/users/{userId}` exists, and no `AgentComputerFile` may be created unless its parent `/users/{userId}/agents/{agentId}` exists.
 3. **Immutable Ownership & Timestamps**: `ownerId`/`uid` and `createdAt` can never be altered after creation. `createdAt` on create and `updatedAt` on create/update must strictly equal `request.time`.
 4. **No Shadow Fields**: Every `create` enforces both `hasAll(...)` and `hasOnly(...)`; every `update` uses action-based `affectedKeys().hasOnly(...)` combined with `isValid[Entity](incoming())`.

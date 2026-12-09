@@ -17,7 +17,12 @@ import {
   type ProviderId,
   type ProviderRuntimeConfig,
 } from './llmProviders.ts';
-import { decryptVaultSecret } from './vaultCrypto.ts';
+import {
+  loadEncryptedRuntimeState,
+  saveEncryptedRuntimeState,
+  stripEphemeralOAuthTokens,
+} from './runtimeStateStore.ts';
+import { decryptVaultSecret, deriveServerSubkey } from './vaultCrypto.ts';
 
 export interface SyncedVaultLlmEntry {
   id: string;
@@ -122,11 +127,26 @@ interface ActiveBridgeState {
   pollingAbortController: AbortController | null;
   pollingTimer: ReturnType<typeof setTimeout> | null;
   allowedChatIds: Set<string>;
+  processedUpdateIds: Set<number>;
   chatSessions: Map<string, ChatSessionState>;
   context: TelegramContextSnapshot;
   recentLogs: TelegramActivityLogItem[];
   pendingEvents: TelegramSyncEvent[];
 }
+
+interface PersistedTelegramBridgeRecord {
+  ownerUid: string;
+  bridgeId: string;
+  botToken: string;
+  botUsername: string;
+  botName: string;
+  mode: 'polling' | 'webhook';
+  webhookUrl?: string;
+  allowedChatIds: string[];
+  context: TelegramContextSnapshot;
+}
+
+const TELEGRAM_STATE_FILE = 'telegram-bridges.enc.json';
 
 interface TelegramUser {
   id: number;
@@ -165,8 +185,38 @@ function generatePairingCode(): string {
   return crypto.randomBytes(4).toString('hex').toUpperCase();
 }
 
-function generateWebhookSecret(): string {
-  return crypto.randomBytes(24).toString('hex');
+export function deriveTelegramWebhookSecret(bridgeId: string, ownerUid: string): string {
+  const configured = process.env.TELEGRAM_WEBHOOK_SECRET?.trim();
+  if (configured && configured.length >= 16) {
+    return crypto
+      .createHmac('sha256', configured)
+      .update(`${ownerUid}:${bridgeId}`, 'utf8')
+      .digest('hex');
+  }
+  return deriveServerSubkey('telegram-webhook-secret-v1', `${ownerUid}:${bridgeId}`).toString('hex');
+}
+
+function isCloudRunRuntime(): boolean {
+  return Boolean(process.env.K_SERVICE) || process.env.TELEGRAM_WEBHOOK_AWAIT === 'true';
+}
+
+function persistActiveTelegramBridges(): void {
+  const records: PersistedTelegramBridgeRecord[] = [];
+  for (const state of bridgesByUid.values()) {
+    if (!state.running) continue;
+    records.push({
+      ownerUid: state.ownerUid,
+      bridgeId: state.bridgeId,
+      botToken: state.botToken,
+      botUsername: state.botUsername,
+      botName: state.botName,
+      mode: state.mode,
+      webhookUrl: state.webhookUrl,
+      allowedChatIds: Array.from(state.allowedChatIds),
+      context: stripEphemeralOAuthTokens(state.context),
+    });
+  }
+  saveEncryptedRuntimeState(TELEGRAM_STATE_FILE, records);
 }
 
 function safeSecretCompare(a: string, b: string): boolean {
@@ -445,6 +495,7 @@ async function processIncomingMessage(state: ActiveBridgeState, msg: TelegramMes
       state.allowedChatIds.add(chatId);
       // Rotate pairing code immediately after successful one-time pairing
       state.pairingCode = generatePairingCode();
+      persistActiveTelegramBridges();
 
       state.pendingEvents.push({
         id: `evt_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`,
@@ -935,7 +986,7 @@ export async function startTelegramBridge(params: {
     bridgesById.delete(existing.bridgeId);
   }
 
-  const webhookSecret = existing?.webhookSecret || generateWebhookSecret();
+  const webhookSecret = deriveTelegramWebhookSecret(params.bridgeId, params.ownerUid);
   const pairingCode = existing?.pairingCode || generatePairingCode();
 
   const state: ActiveBridgeState = {
@@ -954,6 +1005,7 @@ export async function startTelegramBridge(params: {
     pollingAbortController: null,
     pollingTimer: null,
     allowedChatIds: new Set(params.allowedChatIds.map((id) => String(id).trim()).filter(Boolean)),
+    processedUpdateIds: existing?.processedUpdateIds || new Set(),
     chatSessions: existing?.chatSessions || new Map(),
     context: params.context,
     recentLogs: existing?.recentLogs || [],
@@ -976,6 +1028,7 @@ export async function startTelegramBridge(params: {
 
   bridgesByUid.set(params.ownerUid, state);
   bridgesById.set(params.bridgeId, state);
+  persistActiveTelegramBridges();
 
   if (state.mode === 'polling') {
     scheduleNextPoll(state, 50);
@@ -1013,6 +1066,67 @@ export async function stopTelegramBridge(ownerUid: string): Promise<void> {
       () => {}
     );
   }
+  persistActiveTelegramBridges();
+}
+
+export function shutdownTelegramBridgesForExit(): void {
+  // Cleanly abort long-polling loops on SIGTERM without deleting registered HTTPS webhooks
+  for (const state of bridgesByUid.values()) {
+    if (state.mode === 'polling') {
+      stopBridgeInternal(state);
+    }
+  }
+}
+
+export function restorePersistedTelegramBridges(): number {
+  const records = loadEncryptedRuntimeState<PersistedTelegramBridgeRecord[]>(TELEGRAM_STATE_FILE);
+  if (!Array.isArray(records) || records.length === 0) {
+    return 0;
+  }
+
+  let restored = 0;
+  for (const rec of records) {
+    if (!rec?.ownerUid || !rec?.bridgeId || !rec?.botToken) continue;
+    try {
+      const cleanToken = validateTelegramTokenFormat(rec.botToken);
+      const mode: 'polling' | 'webhook' = rec.mode === 'webhook' ? 'webhook' : 'polling';
+      const state: ActiveBridgeState = {
+        bridgeId: rec.bridgeId,
+        ownerUid: rec.ownerUid,
+        botToken: cleanToken,
+        botUsername: rec.botUsername || 'loom_bot',
+        botName: rec.botName || 'Loom Bot',
+        mode,
+        webhookUrl: rec.webhookUrl,
+        webhookSecret: deriveTelegramWebhookSecret(rec.bridgeId, rec.ownerUid),
+        pairingCode: generatePairingCode(),
+        running: true,
+        lastError: null,
+        lastUpdateOffset: 0,
+        pollingAbortController: null,
+        pollingTimer: null,
+        allowedChatIds: new Set(
+          Array.isArray(rec.allowedChatIds)
+            ? rec.allowedChatIds.map((id) => String(id).trim()).filter(Boolean)
+            : []
+        ),
+        processedUpdateIds: new Set(),
+        chatSessions: new Map(),
+        context: rec.context,
+        recentLogs: [],
+        pendingEvents: [],
+      };
+      bridgesByUid.set(state.ownerUid, state);
+      bridgesById.set(state.bridgeId, state);
+      if (state.mode === 'polling') {
+        scheduleNextPoll(state, 500);
+      }
+      restored += 1;
+    } catch {
+      // Skip malformed persisted bridge record
+    }
+  }
+  return restored;
 }
 
 export function syncTelegramBridgeContext(params: {
@@ -1034,6 +1148,7 @@ export function syncTelegramBridgeContext(params: {
       params.allowedChatIds.map((id) => String(id).trim()).filter(Boolean)
     );
   }
+  persistActiveTelegramBridges();
   return { synced: true, running: state.running };
 }
 
@@ -1081,11 +1196,11 @@ export function ackTelegramSyncEvents(ownerUid: string, eventIds: string[]): voi
   state.pendingEvents = state.pendingEvents.filter((evt) => !ackSet.has(evt.id));
 }
 
-export function verifyAndProcessWebhook(params: {
+export async function verifyAndProcessWebhook(params: {
   bridgeId: string;
   secretHeader: string | undefined;
   update: TelegramUpdate;
-}): { ok: boolean; status: number; error?: string } {
+}): Promise<{ ok: boolean; status: number; error?: string; awaited?: boolean }> {
   const state = bridgesById.get(params.bridgeId);
   if (!state || !state.running || state.mode !== 'webhook') {
     return { ok: false, status: 404, error: 'Bridge not active in webhook mode.' };
@@ -1094,12 +1209,37 @@ export function verifyAndProcessWebhook(params: {
     return { ok: false, status: 401, error: 'Invalid Telegram webhook secret token.' };
   }
 
+  const updateId = typeof params.update?.update_id === 'number' ? params.update.update_id : null;
+  if (updateId !== null) {
+    if (state.processedUpdateIds.has(updateId)) {
+      return { ok: true, status: 200, awaited: false };
+    }
+    state.processedUpdateIds.add(updateId);
+    if (state.processedUpdateIds.size > 200) {
+      const oldest = state.processedUpdateIds.values().next().value;
+      if (typeof oldest === 'number') {
+        state.processedUpdateIds.delete(oldest);
+      }
+    }
+  }
+
   if (params.update?.message) {
-    void processIncomingMessage(state, params.update.message).catch((err) => {
+    const workPromise = processIncomingMessage(state, params.update.message).catch((err) => {
       state.lastError = sanitizeTelegramError(err, state.botToken);
     });
+
+    if (isCloudRunRuntime()) {
+      // On Cloud Run (scale-to-zero), keep the request alive until the agent finishes replying
+      // (capped at 45s so Telegram receives HTTP 200 before its 60s webhook timeout).
+      await Promise.race([
+        workPromise,
+        new Promise<void>((resolve) => setTimeout(resolve, 45_000)),
+      ]);
+      return { ok: true, status: 200, awaited: true };
+    }
+    void workPromise;
   }
-  return { ok: true, status: 200 };
+  return { ok: true, status: 200, awaited: false };
 }
 
 export async function sendTelegramNotificationToOwner(

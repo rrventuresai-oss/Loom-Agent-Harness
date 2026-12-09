@@ -14,6 +14,11 @@ import {
   runLlmTurn,
 } from './llmProviders.ts';
 import {
+  loadEncryptedRuntimeState,
+  saveEncryptedRuntimeState,
+  stripEphemeralOAuthTokens,
+} from './runtimeStateStore.ts';
+import {
   type SyncedAgentEntry,
   type SyncedVaultLlmEntry,
   type TelegramContextSnapshot,
@@ -197,8 +202,28 @@ const MAX_MONTH_DAYS: Record<number, number> = {
   12: 31,
 };
 
+interface PersistedSchedulerStateRecord {
+  ownerUid: string;
+  tasks: SyncedScheduledTask[];
+  context: SchedulerContextSnapshot;
+}
+
+const SCHEDULER_STATE_FILE = 'scheduler-state.enc.json';
+
 const userStates = new Map<string, UserSchedulerState>();
 let tickerHandle: ReturnType<typeof setInterval> | null = null;
+
+function persistSchedulerStates(): void {
+  const records: PersistedSchedulerStateRecord[] = [];
+  for (const state of userStates.values()) {
+    records.push({
+      ownerUid: state.ownerUid,
+      tasks: Array.from(state.tasks.values()),
+      context: stripEphemeralOAuthTokens(state.context),
+    });
+  }
+  saveEncryptedRuntimeState(SCHEDULER_STATE_FILE, records);
+}
 
 function parseFieldAtom(
   token: string,
@@ -959,6 +984,7 @@ async function executeScheduledTask(
     timestamp: executedAtIso,
   };
   pushSchedulerLog(state, logEntry);
+  persistSchedulerStates();
   return logEntry;
 }
 
@@ -1005,6 +1031,7 @@ export function syncUserScheduler(params: {
   }
 
   state.tasks = nextMap;
+  persistSchedulerStates();
   const enabledCount = Array.from(nextMap.values()).filter((t) => t.enabled).length;
   return { taskCount: nextMap.size, enabledCount };
 }
@@ -1053,8 +1080,9 @@ export function ackSchedulerEvents(ownerUid: string, eventIds: string[]): void {
   state.pendingEvents = state.pendingEvents.filter((evt) => !ackSet.has(evt.id));
 }
 
-function runSchedulerTick() {
+function collectDueTasks(): Array<{ state: UserSchedulerState; task: SyncedScheduledTask }> {
   const nowMs = Date.now();
+  const due: Array<{ state: UserSchedulerState; task: SyncedScheduledTask }> = [];
   for (const state of userStates.values()) {
     for (const task of state.tasks.values()) {
       if (!task.enabled) continue;
@@ -1072,10 +1100,71 @@ function runSchedulerTick() {
       }
       const dueMs = Date.parse(task.nextRunAt);
       if (Number.isFinite(dueMs) && dueMs <= nowMs) {
-        void executeScheduledTask(state, task, 'schedule');
+        due.push({ state, task });
       }
     }
   }
+  return due;
+}
+
+function runSchedulerTick() {
+  for (const { state, task } of collectDueTasks()) {
+    void executeScheduledTask(state, task, 'schedule');
+  }
+}
+
+/**
+ * Synchronous Cloud Scheduler trigger: evaluates all due tasks and awaits completion
+ * before returning so Cloud Run scale-to-zero keeps CPU allocated during execution.
+ */
+export async function runDueScheduledTasksNow(): Promise<{
+  checkedUsers: number;
+  executedCount: number;
+  executedTasks: Array<{ taskId: string; taskName: string; status: 'completed' | 'failed'; durationMs: number }>;
+}> {
+  const due = collectDueTasks();
+  const executedTasks: Array<{
+    taskId: string;
+    taskName: string;
+    status: 'completed' | 'failed';
+    durationMs: number;
+  }> = [];
+
+  for (const { state, task } of due) {
+    const log = await executeScheduledTask(state, task, 'schedule');
+    executedTasks.push({
+      taskId: log.taskId,
+      taskName: log.taskName,
+      status: log.status,
+      durationMs: log.durationMs,
+    });
+  }
+
+  return {
+    checkedUsers: userStates.size,
+    executedCount: executedTasks.length,
+    executedTasks,
+  };
+}
+
+export function restorePersistedSchedulerStates(): number {
+  const records = loadEncryptedRuntimeState<PersistedSchedulerStateRecord[]>(SCHEDULER_STATE_FILE);
+  if (!Array.isArray(records) || records.length === 0) {
+    return 0;
+  }
+  let restoredTasks = 0;
+  for (const rec of records) {
+    if (!rec?.ownerUid || !Array.isArray(rec.tasks)) continue;
+    const state = getOrCreateUserSchedulerState(rec.ownerUid);
+    state.context = rec.context;
+    state.tasks = new Map();
+    for (const task of rec.tasks) {
+      if (!task?.id || !task?.prompt) continue;
+      state.tasks.set(task.id, task);
+      if (task.enabled) restoredTasks += 1;
+    }
+  }
+  return restoredTasks;
 }
 
 export function startTaskSchedulerTicker(): void {
@@ -1084,4 +1173,10 @@ export function startTaskSchedulerTicker(): void {
   if (typeof tickerHandle.unref === 'function') {
     tickerHandle.unref();
   }
+}
+
+export function stopTaskSchedulerTicker(): void {
+  if (!tickerHandle) return;
+  clearInterval(tickerHandle);
+  tickerHandle = null;
 }

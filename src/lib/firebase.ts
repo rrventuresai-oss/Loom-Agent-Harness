@@ -12,7 +12,6 @@ import firebaseConfig from '../../firebase-applet-config.json';
 import { ALL_GOOGLE_WORKSPACE_SCOPES } from '../types/loom';
 
 export const SCOPES = [...ALL_GOOGLE_WORKSPACE_SCOPES];
-export const ALLOWED_EMAIL = 'joshjreed1@gmail.com';
 
 const app = initializeApp(firebaseConfig);
 export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
@@ -31,9 +30,16 @@ const googleProvider = new GoogleAuthProvider();
 for (const scope of SCOPES) {
   googleProvider.addScope(scope);
 }
-googleProvider.setCustomParameters({
-  login_hint: ALLOWED_EMAIL,
-});
+const optionalLoginHint = (import.meta.env.VITE_ALLOWED_EMAIL || '').trim();
+if (optionalLoginHint && optionalLoginHint !== '*') {
+  googleProvider.setCustomParameters({
+    login_hint: optionalLoginHint,
+  });
+} else {
+  googleProvider.setCustomParameters({
+    prompt: 'select_account',
+  });
+}
 
 // In-memory ONLY cache for primary Google OAuth access token (never stored in localStorage/sessionStorage)
 let cachedDriveAccessToken: string | null = null;
@@ -120,19 +126,39 @@ async function testConnection() {
 }
 void testConnection();
 
-function isAuthorizedUser(user: User | null): user is User {
-  return Boolean(
-    user &&
-      user.emailVerified &&
-      user.email &&
-      user.email.toLowerCase() === ALLOWED_EMAIL
-  );
+async function verifyServerWorkspaceAccess(user: User): Promise<{ ok: boolean; error?: string }> {
+  if (!user.emailVerified || !user.email) {
+    return { ok: false, error: 'A verified Google email address is required.' };
+  }
+  try {
+    const idToken = await user.getIdToken();
+    const res = await fetch('/api/auth/verify', {
+      method: 'GET',
+      headers: {
+        Authorization: `Bearer ${idToken}`,
+      },
+    });
+    if (res.ok) {
+      return { ok: true };
+    }
+    const data = (await res.json().catch(() => null)) as { error?: string } | null;
+    return {
+      ok: false,
+      error: data?.error || 'Access denied. Your Google account is not authorized for this workspace.',
+    };
+  } catch {
+    // Allow brief network startup retries rather than forcibly logging out on transient fetch errors
+    return { ok: false, error: 'Unable to verify workspace access with the server. Please try again.' };
+  }
 }
 
 export function subscribeAuthState(
   onChange: (state: { user: User | null; driveAccessToken: string | null; ready: boolean }) => void
 ) {
+  let checkSeq = 0;
   return onAuthStateChanged(auth, (user) => {
+    checkSeq += 1;
+    const currentSeq = checkSeq;
     if (!user) {
       cachedDriveAccessToken = null;
       notifyWorkspaceSessionClear();
@@ -140,14 +166,18 @@ export function subscribeAuthState(
       return;
     }
     if (!isSigningIn) {
-      if (!isAuthorizedUser(user)) {
-        cachedDriveAccessToken = null;
-        notifyWorkspaceSessionClear();
-        void signOut(auth);
-        onChange({ user: null, driveAccessToken: null, ready: true });
-        return;
-      }
-      onChange({ user, driveAccessToken: cachedDriveAccessToken, ready: true });
+      void (async () => {
+        const verdict = await verifyServerWorkspaceAccess(user);
+        if (currentSeq !== checkSeq) return;
+        if (!verdict.ok) {
+          cachedDriveAccessToken = null;
+          notifyWorkspaceSessionClear();
+          await signOut(auth).catch(() => {});
+          onChange({ user: null, driveAccessToken: null, ready: true });
+          return;
+        }
+        onChange({ user, driveAccessToken: cachedDriveAccessToken, ready: true });
+      })();
     }
   });
 }
@@ -159,11 +189,12 @@ export async function signInWithGoogleWorkspace(): Promise<{
   try {
     isSigningIn = true;
     const result = await signInWithPopup(auth, googleProvider);
-    if (!isAuthorizedUser(result.user)) {
+    const verdict = await verifyServerWorkspaceAccess(result.user);
+    if (!verdict.ok) {
       cachedDriveAccessToken = null;
       notifyWorkspaceSessionClear();
-      await signOut(auth);
-      throw new Error(`Access denied. This workspace is restricted to ${ALLOWED_EMAIL}.`);
+      await signOut(auth).catch(() => {});
+      throw new Error(verdict.error || 'Access denied for this workspace.');
     }
     const credential = GoogleAuthProvider.credentialFromResult(result);
     cachedDriveAccessToken = credential?.accessToken ?? null;

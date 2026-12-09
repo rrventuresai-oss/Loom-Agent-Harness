@@ -393,8 +393,8 @@ export function TelegramBridgePanel({
                 onChange={(e) => setModeInput(e.target.value as TelegramBridgeMode)}
                 className="w-full h-9 px-3 text-xs rounded-lg border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-950"
               >
-                <option value="polling">Long Polling (Recommended — works in Preview & Local)</option>
-                <option value="webhook">HTTPS Webhook (For deployed HTTPS domains)</option>
+                <option value="polling">Long Polling (Best for Local Dev &amp; Always-On VPS)</option>
+                <option value="webhook">HTTPS Webhook (Best for Google Cloud Run Scale-to-Zero)</option>
               </select>
             </div>
 

@@ -16,13 +16,15 @@ export interface AuthenticatedRequest extends Request {
 
 let cachedProjectId: string | null = null;
 
-function getFirebaseProjectId(): string {
+export function getFirebaseProjectId(): string {
+  const envProjectId = process.env.FIREBASE_PROJECT_ID?.trim();
+  if (envProjectId) return envProjectId;
   if (cachedProjectId) return cachedProjectId;
   const configPath = path.resolve(process.cwd(), 'firebase-applet-config.json');
   const raw = fs.readFileSync(configPath, 'utf8');
   const parsed = JSON.parse(raw) as { projectId?: string };
   if (!parsed.projectId) {
-    throw new Error('Missing projectId in firebase-applet-config.json');
+    throw new Error('Missing projectId in firebase-applet-config.json or FIREBASE_PROJECT_ID.');
   }
   cachedProjectId = parsed.projectId;
   return cachedProjectId;
@@ -32,7 +34,37 @@ const FIREBASE_JWKS = createRemoteJWKSet(
   new URL('https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com')
 );
 
-const ALLOWED_EMAIL = 'joshjreed1@gmail.com';
+const DEFAULT_ALLOWED_EMAIL = 'joshjreed1@gmail.com';
+
+export interface AccessPolicy {
+  mode: 'allowlist' | 'any_verified';
+  emails: string[];
+}
+
+export function getAccessPolicy(): AccessPolicy {
+  const raw = (process.env.ALLOWED_EMAILS || process.env.ALLOWED_EMAIL || '').trim();
+  if (raw === '*') {
+    return { mode: 'any_verified', emails: [] };
+  }
+  if (raw.length > 0) {
+    const emails = Array.from(
+      new Set(
+        raw
+          .split(',')
+          .map((e) => e.trim().toLowerCase())
+          .filter(Boolean)
+      )
+    );
+    if (emails.length > 0) {
+      return { mode: 'allowlist', emails };
+    }
+  }
+  return { mode: 'allowlist', emails: [DEFAULT_ALLOWED_EMAIL] };
+}
+
+export function isSingleTenantLocked(): boolean {
+  return getAccessPolicy().mode === 'allowlist';
+}
 
 export async function verifyFirebaseIdToken(idToken: string): Promise<AuthenticatedUser> {
   const projectId = getFirebaseProjectId();
@@ -46,12 +78,13 @@ export async function verifyFirebaseIdToken(idToken: string): Promise<Authentica
   const emailVerified = payload.email_verified === true;
   const name = typeof payload.name === 'string' ? payload.name : email;
 
-  if (!uid || !emailVerified) {
-    throw new Error('Verified Firebase account required.');
+  if (!uid || !email || !emailVerified) {
+    throw new Error('Verified Google account required.');
   }
 
-  if (email.toLowerCase() !== ALLOWED_EMAIL) {
-    throw new Error(`Access denied. This workspace is restricted to ${ALLOWED_EMAIL}.`);
+  const policy = getAccessPolicy();
+  if (policy.mode === 'allowlist' && !policy.emails.includes(email.toLowerCase())) {
+    throw new Error('Access denied. Your Google account is not authorized for this workspace.');
   }
 
   return { uid, email, emailVerified, name };

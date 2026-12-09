@@ -22,6 +22,12 @@ let cachedLocalFileKey: Buffer | null | undefined = undefined;
 
 function getWorkspaceSalt(): string {
   if (cachedWorkspaceSalt) return cachedWorkspaceSalt;
+  const envProjectId = process.env.FIREBASE_PROJECT_ID?.trim();
+  const envDbId = process.env.FIREBASE_DATABASE_ID?.trim();
+  if (envProjectId) {
+    cachedWorkspaceSalt = `loom-vault-salt:v1:${envProjectId}:${envDbId || '(default)'}`;
+    return cachedWorkspaceSalt;
+  }
   try {
     const configPath = path.join(WORKSPACE_ROOT, 'firebase-applet-config.json');
     if (fs.existsSync(configPath)) {
@@ -39,6 +45,14 @@ function getWorkspaceSalt(): string {
   }
   cachedWorkspaceSalt = 'loom-vault-salt:v1:default';
   return cachedWorkspaceSalt;
+}
+
+function getLocalKeyFilePath(): string {
+  const customDir = process.env.LOOM_DATA_DIR?.trim();
+  if (customDir) {
+    return path.join(path.resolve(customDir), '.vault-local.key');
+  }
+  return LOCAL_KEY_FILE;
 }
 
 function getEnvVaultKey(): Buffer | null {
@@ -66,8 +80,16 @@ function getOrCreateLocalFileKey(createIfMissing: boolean): Buffer | null {
   if (cachedLocalFileKey !== undefined && (cachedLocalFileKey !== null || !createIfMissing)) {
     return cachedLocalFileKey;
   }
+  const keyFilePath = getLocalKeyFilePath();
   try {
-    if (fs.existsSync(LOCAL_KEY_FILE)) {
+    if (fs.existsSync(keyFilePath)) {
+      const hex = fs.readFileSync(keyFilePath, 'utf8').trim();
+      if (/^[0-9a-fA-F]{64}$/.test(hex)) {
+        cachedLocalFileKey = Buffer.from(hex, 'hex');
+        return cachedLocalFileKey;
+      }
+    }
+    if (keyFilePath !== LOCAL_KEY_FILE && fs.existsSync(LOCAL_KEY_FILE)) {
       const hex = fs.readFileSync(LOCAL_KEY_FILE, 'utf8').trim();
       if (/^[0-9a-fA-F]{64}$/.test(hex)) {
         cachedLocalFileKey = Buffer.from(hex, 'hex');
@@ -77,8 +99,9 @@ function getOrCreateLocalFileKey(createIfMissing: boolean): Buffer | null {
     if (!createIfMissing) {
       return null;
     }
+    fs.mkdirSync(path.dirname(keyFilePath), { recursive: true, mode: 0o700 });
     const generated = crypto.randomBytes(32);
-    fs.writeFileSync(LOCAL_KEY_FILE, `${generated.toString('hex')}\n`, { mode: 0o600 });
+    fs.writeFileSync(keyFilePath, `${generated.toString('hex')}\n`, { mode: 0o600 });
     cachedLocalFileKey = generated;
     return cachedLocalFileKey;
   } catch {
@@ -111,6 +134,18 @@ function getPrimaryVaultMasterKey(): Buffer {
   if (fileKey) return fileKey;
 
   return EPHEMERAL_FALLBACK_KEY;
+}
+
+export function deriveServerSubkey(purpose: string, context: string): Buffer {
+  const master = getPrimaryVaultMasterKey();
+  const derived = crypto.hkdfSync(
+    'sha256',
+    master,
+    Buffer.from(getWorkspaceSalt(), 'utf8'),
+    Buffer.from(`${purpose}:${context}`, 'utf8'),
+    32
+  );
+  return Buffer.from(derived);
 }
 
 function getDecryptionCandidateKeys(): Buffer[] {

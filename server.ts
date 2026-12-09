@@ -1,8 +1,8 @@
 import 'dotenv/config';
+import crypto from 'crypto';
 import express, { type Request, type Response } from 'express';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { createServer as createViteServer } from 'vite';
 import { AgentVirtualComputer, type VirtualComputerFile } from './server/agentComputer.ts';
 import {
   type AgentDocumentContext,
@@ -15,7 +15,11 @@ import {
   executeSkillImplementation,
   runAgentLoop,
 } from './server/agentEngine.ts';
-import { type AuthenticatedRequest, requireFirebaseAuth } from './server/auth.ts';
+import {
+  type AuthenticatedRequest,
+  isSingleTenantLocked,
+  requireFirebaseAuth,
+} from './server/auth.ts';
 import {
   type EmailLoginAuthMode,
   buildBasicAuthHeader,
@@ -40,7 +44,10 @@ import {
   type SyncedWorkflowEntry,
   ackSchedulerEvents,
   getSchedulerStatus,
+  restorePersistedSchedulerStates,
+  runDueScheduledTasksNow,
   startTaskSchedulerTicker,
+  stopTaskSchedulerTicker,
   syncUserScheduler,
   triggerScheduledTaskNow,
   validateCronExpression,
@@ -49,7 +56,9 @@ import {
   type TelegramContextSnapshot,
   ackTelegramSyncEvents,
   getTelegramBridgeStatus,
+  restorePersistedTelegramBridges,
   rotateTelegramPairingCode,
+  shutdownTelegramBridgesForExit,
   startTelegramBridge,
   stopTelegramBridge,
   syncTelegramBridgeContext,
@@ -69,8 +78,10 @@ const __dirname = path.dirname(__filename);
 
 async function startServer() {
   const app = express();
-  const PORT = 3000;
+  const parsedPort = Number.parseInt(process.env.PORT || '3000', 10);
+  const PORT = Number.isFinite(parsedPort) && parsedPort > 0 ? parsedPort : 3000;
 
+  app.set('trust proxy', 1);
   app.disable('x-powered-by');
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -81,14 +92,28 @@ async function startServer() {
 
   app.use(express.json({ limit: '12mb' }));
 
-  // Health & runtime capability status (no secrets)
+  // Health & runtime capability status (no secrets or PII)
   app.get('/api/health', (_req: Request, res: Response) => {
     res.json({
       status: 'ok',
       builtInGeminiReady: Boolean(process.env.GEMINI_API_KEY),
       persistentVaultKeyConfigured: isPersistentVaultKeyConfigured(),
       vaultKeySource: getVaultKeySource(),
+      singleTenantLocked: isSingleTenantLocked(),
+      cloudRunRuntime: Boolean(process.env.K_SERVICE),
+      cloudSchedulerConfigured: Boolean(
+        process.env.SCHEDULER_CRON_SECRET && process.env.SCHEDULER_CRON_SECRET.trim().length >= 16
+      ),
       providers: PROVIDER_DEFAULTS,
+    });
+  });
+
+  // Verify signed-in Google account against this instance's runtime ALLOWED_EMAIL policy
+  app.get('/api/auth/verify', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+    res.json({
+      authorized: true,
+      uid: req.user!.uid,
+      email: req.user!.email,
     });
   });
 
@@ -867,8 +892,10 @@ Return ONLY valid JSON without markdown fences.`;
       const mode: 'polling' | 'webhook' = body.mode === 'webhook' ? 'webhook' : 'polling';
       let webhookUrl: string | undefined;
       if (mode === 'webhook') {
+        const envOrigin = process.env.APP_URL?.trim();
         const candidateOrigin = (
           body.webhookOrigin ||
+          envOrigin ||
           `${req.protocol === 'https' || req.headers['x-forwarded-proto'] === 'https' ? 'https' : 'http'}://${req.get('host')}`
         ).replace(/\/+$/, '');
         if (!candidateOrigin.startsWith('https://')) {
@@ -960,14 +987,14 @@ Return ONLY valid JSON without markdown fences.`;
   });
 
   // Telegram Inbound Webhook (Authenticated strictly via X-Telegram-Bot-Api-Secret-Token timingSafeEqual)
-  app.post('/api/telegram/webhook/:bridgeId', (req: Request, res: Response) => {
+  app.post('/api/telegram/webhook/:bridgeId', async (req: Request, res: Response) => {
     const bridgeId = String(req.params.bridgeId || '');
     if (!/^[a-zA-Z0-9_-]{1,128}$/.test(bridgeId)) {
       res.status(400).json({ error: 'Invalid bridge ID.' });
       return;
     }
     const secretHeader = req.headers['x-telegram-bot-api-secret-token'];
-    const result = verifyAndProcessWebhook({
+    const result = await verifyAndProcessWebhook({
       bridgeId,
       secretHeader: typeof secretHeader === 'string' ? secretHeader : undefined,
       update: req.body as { update_id: number; message?: never },
@@ -1143,8 +1170,45 @@ Return ONLY valid JSON without markdown fences.`;
     res.json({ ok: true });
   });
 
-  // Vite dev middleware or static production build
+  // Google Cloud Scheduler trigger (allows scale-to-zero Cloud Run instances to execute due tasks on schedule)
+  app.post('/api/scheduler/tick', async (req: Request, res: Response) => {
+    const configuredSecret = process.env.SCHEDULER_CRON_SECRET?.trim() || '';
+    if (configuredSecret.length < 16) {
+      res.status(503).json({
+        error: 'Cloud Scheduler trigger is not enabled. Configure SCHEDULER_CRON_SECRET (>= 16 chars).',
+      });
+      return;
+    }
+
+    const authHeader = typeof req.headers.authorization === 'string' ? req.headers.authorization : '';
+    const bearerSecret = authHeader.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
+    const customHeader =
+      typeof req.headers['x-loom-scheduler-secret'] === 'string'
+        ? req.headers['x-loom-scheduler-secret'].trim()
+        : '';
+    const supplied = bearerSecret || customHeader;
+
+    const hashA = crypto.createHash('sha256').update(supplied, 'utf8').digest();
+    const hashB = crypto.createHash('sha256').update(configuredSecret, 'utf8').digest();
+    if (!supplied || !crypto.timingSafeEqual(hashA, hashB)) {
+      res.status(401).json({ error: 'Invalid scheduler trigger secret.' });
+      return;
+    }
+
+    try {
+      const summary = await runDueScheduledTasksNow();
+      res.json({ ok: true, ...summary });
+    } catch (err) {
+      res.status(500).json({
+        ok: false,
+        error: err instanceof Error ? err.message : 'Scheduler tick execution failed.',
+      });
+    }
+  });
+
+  // Vite dev middleware (lazy-loaded only outside production) or static production build
   if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -1158,11 +1222,33 @@ Return ONLY valid JSON without markdown fences.`;
     });
   }
 
+  // Restore persisted encrypted Telegram bridges & scheduled tasks before starting the background ticker
+  const restoredBridges = restorePersistedTelegramBridges();
+  const restoredTasks = restorePersistedSchedulerStates();
+  if (restoredBridges > 0 || restoredTasks > 0) {
+    console.log(
+      `Restored ${restoredBridges} Telegram bridge(s) and ${restoredTasks} active scheduled task(s) from encrypted runtime state.`
+    );
+  }
+
   startTaskSchedulerTicker();
 
-  app.listen(PORT, '0.0.0.0', () => {
+  const server = app.listen(PORT, '0.0.0.0', () => {
     console.log(`Loom Agent Harness server running on http://0.0.0.0:${PORT}`);
   });
+
+  const handleShutdown = (signal: string) => {
+    console.log(`Received ${signal}; shutting down Loom server gracefully...`);
+    stopTaskSchedulerTicker();
+    shutdownTelegramBridgesForExit();
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 8_000).unref();
+  };
+
+  process.on('SIGTERM', () => handleShutdown('SIGTERM'));
+  process.on('SIGINT', () => handleShutdown('SIGINT'));
 }
 
 startServer().catch((err) => {

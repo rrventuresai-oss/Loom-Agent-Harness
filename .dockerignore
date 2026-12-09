@@ -1,0 +1,14 @@
+node_modules
+dist
+build
+.git
+.env
+.env.*
+!.env.example
+.aistudio
+.playwright-cli
+.vault-local.key
+.loom-runtime
+public/assets/aistudio
+*.log
+coverage
