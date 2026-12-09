@@ -1,7 +1,7 @@
 services:
   loom:
     # Replace YOUR_GITHUB_USERNAME/YOUR_REPO with your lowercase GitHub repo path
-    image: ghcr.io/YOUR_GITHUB_USERNAME/YOUR_REPO:latest
+    image: ghcr.io/rrventuresai-oss/loom-agent-harness:latest
     restart: unless-stopped
     ports:
       - "8080:8080"
