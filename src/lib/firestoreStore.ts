@@ -1206,6 +1206,37 @@ export async function deleteThreadRuns(uid: string, runIds: string[]): Promise<v
   }
 }
 
+// ---------------- RESET WORKSPACE ----------------
+/**
+ * Deletes the user's working data: chat history, projects, memories, skills,
+ * workflows, scheduled tasks and every agent's computer files. Agent profiles,
+ * the connector vault, Telegram bridges and the profile itself are kept.
+ */
+export async function resetWorkspaceData(uid: string): Promise<void> {
+  const path = `users/${uid}`;
+  try {
+    const refs = [];
+    for (const name of ['runs', 'projects', 'memories', 'skills', 'workflows', 'scheduledTasks']) {
+      const snap = await getDocs(query(collection(db, 'users', uid, name), where('ownerId', '==', uid)));
+      refs.push(...snap.docs.map((d) => d.ref));
+    }
+    const agentsSnap = await getDocs(query(collection(db, 'users', uid, 'agents'), where('ownerId', '==', uid)));
+    for (const agent of agentsSnap.docs) {
+      const files = await getDocs(
+        query(collection(db, 'users', uid, 'agents', agent.id, 'files'), where('ownerId', '==', uid))
+      );
+      refs.push(...files.docs.map((d) => d.ref));
+    }
+    for (let i = 0; i < refs.length; i += 400) {
+      const batch = writeBatch(db);
+      refs.slice(i, i + 400).forEach((r) => batch.delete(r));
+      await batch.commit();
+    }
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
 // ---------------- TELEGRAM REMOTE BRIDGES ----------------
 export function subscribeTelegramBridges(
   uid: string,
