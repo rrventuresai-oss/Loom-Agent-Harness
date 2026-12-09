@@ -6,6 +6,7 @@ import {
   GitBranch,
   KeyRound,
   LogOut,
+  RotateCcw,
   Moon,
   Sun,
   Terminal,
@@ -30,6 +31,7 @@ interface SidebarProps {
   darkMode: boolean;
   onToggleDarkMode: () => void;
   onSignOut: () => void;
+  onResetWorkspace: () => void;
 }
 
 const NAV_ITEMS: Array<{
@@ -57,6 +59,7 @@ export function Sidebar({
   darkMode,
   onToggleDarkMode,
   onSignOut,
+  onResetWorkspace,
 }: SidebarProps) {
   function getCount(id: NavSection): number | null {
     if (id === 'agents') return counts.agents;
@@ -124,6 +127,15 @@ export function Sidebar({
             Storage: Firestore {driveConnected ? '· Google Drive' : ''}
           </p>
         </div>
+
+        <button
+          type="button"
+          onClick={onResetWorkspace}
+          className="w-full flex items-center justify-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border border-rose-200 dark:border-rose-900/60 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/40 transition-colors"
+        >
+          <RotateCcw className="w-3.5 h-3.5" />
+          <span>Reset workspace</span>
+        </button>
 
         <div className="flex items-center justify-between gap-2 pt-1">
           <button

@@ -66,6 +66,7 @@ import {
   normalizeComputerPath,
   recordScheduledTaskExecution,
   recordWorkflowRun,
+  resetWorkspaceData,
   renameThreadRuns,
   rotateVaultEntrySecret,
   saveCompletedAgentRun,
@@ -2086,6 +2087,34 @@ function WorkspaceApp() {
     });
   }
 
+  function requestResetWorkspace() {
+    if (!user) return;
+    const uid = user.uid;
+    setConfirmRequest({
+      title: 'Reset workspace?',
+      description:
+        'This permanently deletes your working data and cannot be undone. Your agents, connector vault, Telegram bridges and account are kept.',
+      details: [
+        `${runs.length} chat runs`,
+        `${projects.length} projects`,
+        `${memories.length} memories`,
+        `${skills.length} skills`,
+        `${workflows.length} workflows`,
+        `${scheduledTasks.length} scheduled tasks`,
+        'All agent computer files',
+      ],
+      confirmLabel: 'Reset workspace',
+      tone: 'danger',
+      onConfirm: async () => {
+        await resetWorkspaceData(uid);
+        setMessages([]);
+        setActiveThreadId(null);
+        setActiveProjectId(null);
+        showToast('Workspace reset.');
+      },
+    });
+  }
+
   async function executeConfirmation() {
     if (!confirmRequest || confirmBusy) return;
     setConfirmBusy(true);
@@ -2130,6 +2159,7 @@ function WorkspaceApp() {
         darkMode={darkMode}
         onToggleDarkMode={() => setDarkMode((d) => !d)}
         onSignOut={() => void logoutUser()}
+        onResetWorkspace={requestResetWorkspace}
       />
 
       <div className="flex-1 flex flex-col min-w-0">
