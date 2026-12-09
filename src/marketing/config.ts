@@ -6,7 +6,7 @@ export const SITE = {
   contactEmail: 'support@example.com',
   checkoutUrl: '',
   appPath: '/app',
-  price: 49,
+  price: 19,
   priceInterval: 'month',
   effectiveDate: 'December 9, 2026',
 };
